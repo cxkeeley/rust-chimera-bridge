@@ -1,0 +1,506 @@
+use serde_json::Value;
+
+use crate::config::Config;
+use crate::models::anthropic::{
+    AnthropicMessage, AnthropicRequest, AnthropicTool, ContentBlock, ContentBlockItem, SystemBlock,
+};
+use crate::models::openai::{
+    OpenAIFunctionCall, OpenAIMessage, OpenAIRequest, OpenAITool, OpenAIToolCall,
+    OpenAIFunctionDef,
+};
+
+/// Translate an Anthropic request to an OpenAI-compatible request.
+/// Follows vLLM's conversion pattern:
+/// 1. Extract system prompt (top-level `system` field + inline `role: system` messages)
+/// 2. Convert content blocks (text→text, image→image_url, tool_use→tool_calls, tool_result→tool)
+/// 3. Map tool_choice (auto→auto, any→required, tool→named function)
+/// 4. Convert tool schemas (input_schema → parameters, inline, no $ref/$defs)
+pub fn translate_request(
+    anthropic: AnthropicRequest,
+    config: &Config,
+    persona: &Option<String>,
+) -> OpenAIRequest {
+    // ── Step 1: Extract system prompt ────────────────────────────────────
+    let sys_p = extract_system_prompt(&anthropic.system);
+    tracing::debug!(sys_p_len = sys_p.len(), "[translate] System prompt extracted");
+
+    // ── Step 2: Translate messages ──────────────────────────────────────
+    let mut messages: Vec<OpenAIMessage> = Vec::new();
+    let mut system_extra = String::new();
+    tracing::debug!(msg_count = anthropic.messages.len(), "[translate] Translating messages");
+
+    for (i, msg) in anthropic.messages.iter().enumerate() {
+        if msg.role == "system" {
+            // Merge inline system messages into the system prompt
+            // (ornith model requires system message to be at the very beginning)
+            if let Some(text) = extract_message_text(msg) {
+                if !system_extra.is_empty() {
+                    system_extra.push_str("\n\n");
+                }
+                system_extra.push_str(&text);
+            }
+            tracing::debug!(idx = i, "[translate] Inline system message merged into system prompt");
+            continue;
+        }
+        let translated = translate_message(msg);
+        tracing::debug!(
+            idx = i, role = %translated.role,
+            content_len = translated.content.as_ref().map(|c| c.len()).unwrap_or(0),
+            has_tool_calls = translated.tool_calls.is_some(),
+            "[translate] Message translated"
+        );
+        messages.push(translated);
+    }
+
+    // Build final system prompt: persona + top-level system + inline system messages
+    let mut combined_sys = String::new();
+    if let Some(persona_text) = persona {
+        combined_sys.push_str(persona_text);
+    }
+    if !sys_p.is_empty() {
+        if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
+        combined_sys.push_str(&sys_p);
+    }
+    if !system_extra.is_empty() {
+        if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
+        combined_sys.push_str(&system_extra);
+    }
+
+    if !combined_sys.is_empty() {
+        messages.insert(0, OpenAIMessage {
+            role: "system".to_string(),
+            content: Some(combined_sys),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    // Merge consecutive same-role messages
+    let pre_merge = messages.len();
+    messages = merge_messages(messages);
+    tracing::debug!(before = pre_merge, after = messages.len(), "[translate] Messages merged");
+
+    // ── Step 4: Convert tools ───────────────────────────────────────────
+    let mut tools: Option<Vec<OpenAITool>> = None;
+    let mut tool_choice: Option<Value> = None;
+
+    if let Some(anthropic_tools) = &anthropic.tools {
+        tracing::debug!(count = anthropic_tools.len(), "[translate] Converting tool schemas");
+        let converted: Vec<OpenAITool> = anthropic_tools
+            .iter()
+            .map(convert_tool_schema)
+            .collect();
+        if !converted.is_empty() {
+            tools = Some(converted);
+        }
+    }
+
+    // Map tool_choice
+    if let Some(tc) = &anthropic.tool_choice {
+        tracing::debug!(choice_type = %tc.choice_type, "[translate] Mapping tool_choice");
+        tool_choice = Some(match tc.choice_type.as_str() {
+            "auto" => Value::String("auto".to_string()),
+            "any" => Value::String("required".to_string()),
+            "tool" => {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {"name": tc.name.as_deref().unwrap_or("")}
+                })
+            }
+            _ => Value::String("auto".to_string()),
+        });
+    }
+
+    // ── Step 5: Generic greeting detection — strip tools for DeepSeek ────
+    // DeepSeek-V4-Flash has a known flaw where it hallucinates a markdown list
+    // of its available tools if the user prompt is extremely short (like "hello")
+    // because the tools array dominates its attention at the end of the context window.
+    if tools.is_some() {
+        let last_user_msg = anthropic.messages.iter().rev().find(|m| m.role == "user");
+        if let Some(last) = last_user_msg {
+            let user_text = extract_message_text(last).unwrap_or_default();
+            let trimmed = user_text.trim().to_lowercase();
+            if matches!(trimmed.as_str(), "hello" | "hi" | "hey" | "hello!" | "hi!" | "hey!" | "") {
+                tracing::info!(
+                    "[translate] Generic greeting detected — stripping tools array to prevent DeepSeek hallucination"
+                );
+                tools = None;
+                tool_choice = None;
+            }
+        }
+    }
+
+    // ── Step 6: Build the final payload ─────────────────────────────────
+    let mut req = OpenAIRequest {
+        model: config.upstream.model.clone(),
+        messages,
+        stream: true,
+        temperature: Some(anthropic.temperature.unwrap_or(config.model.temperature)),
+        max_tokens: Some(anthropic.max_tokens.unwrap_or(config.model.max_tokens)),
+        tools,
+        tool_choice,
+        user: None,
+        reasoning_effort: None,
+        parallel_tool_calls: None,
+        stream_options: None,
+    };
+
+    // Map Anthropic-specific fields
+    if let Some(user_id) = &anthropic.user_id {
+        if user_id.len() <= 256 {
+            let sanitized: String = user_id.chars().filter(|&c| c.is_ascii_graphic() || c == ' ').collect();
+            if !sanitized.is_empty() {
+                tracing::debug!(user = %sanitized, "[translate] Mapped user_id → user");
+                req.user = Some(sanitized);
+            }
+        }
+    }
+
+    if let Some(effort) = &anthropic.effort {
+        if ["low", "medium", "high"].contains(&effort.as_str()) {
+            tracing::debug!(effort = %effort, "[translate] Mapped effort → reasoning_effort");
+            req.reasoning_effort = Some(effort.clone());
+        }
+    }
+
+    if anthropic.disable_parallel_tool_use == Some(true) {
+        tracing::debug!("[translate] Setting parallel_tool_calls=false");
+        req.parallel_tool_calls = Some(false);
+    }
+
+    if config.model.stream_usage_enabled {
+        tracing::debug!("[translate] Adding stream_options with include_usage");
+        req.stream_options = Some(serde_json::json!({"include_usage": true}));
+    }
+
+    let roles: Vec<String> = req.messages.iter().map(|m| m.role.clone()).collect();
+    tracing::debug!(
+        roles = ?roles,
+        "[translate] Message roles in order"
+    );
+
+    let payload_json = serde_json::to_string(&req).unwrap_or_default();
+    tracing::debug!(
+        payload_bytes = payload_json.len(),
+        msg_count = req.messages.len(),
+        tool_count = req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+        model = %req.model,
+        "[translate] Final OpenAI payload built"
+    );
+
+    req
+}
+
+/// Extract the system prompt from either a string or a list of blocks.
+/// Skips blocks with `cache_control` set — these are Claude Code's ephemeral
+/// skill/agent injections that cause DeepSeek to hallucinate.
+fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
+    match system {
+        None => String::new(),
+        Some(SystemBlock::String(s)) => s.clone(),
+        Some(SystemBlock::Blocks(blocks)) => {
+            // Log block summary for diagnostics
+            let summary: Vec<String> = blocks
+                .iter()
+                .map(|b| format!("{}({}b,cc={})", b.block_type, b.text.len(), b.cache_control.is_some()))
+                .collect();
+            tracing::debug!(blocks = ?summary, "[translate] System prompt blocks");
+
+            // Skip blocks with cache_control — these are Claude Code's ephemeral
+            // skill/agent injections that contain massive skills lists causing
+            // DeepSeek to hallucinate.
+            let text: String = blocks
+                .iter()
+                .filter(|b| b.block_type == "text" && b.cache_control.is_none())
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            // Trim Claude Code noise from system prompt
+            trim_system_noise(&text)
+        }
+    }
+}
+
+/// Trim Claude Code noise from the system prompt.
+/// Claude Code appends massive skills lists, gitStatus snapshots, and agent type
+/// listings that cause DeepSeek to continue generating them instead of responding.
+fn trim_system_noise(sys_p: &str) -> String {
+    if sys_p.is_empty() {
+        return String::new();
+    }
+
+    let noise_markers = [
+        "\ngitStatus:",
+        "\nUser-invocable skills:",
+        "\nAvailable skills:",
+        "\nAvailable agent types:",
+        "\nUser-invocable agent types:",
+    ];
+
+    let mut cut_pos = sys_p.len();
+    for marker in &noise_markers {
+        if let Some(pos) = sys_p.find(marker) {
+            if pos < cut_pos {
+                cut_pos = pos;
+            }
+        }
+    }
+
+    if cut_pos < sys_p.len() {
+        let trimmed = sys_p[..cut_pos].trim();
+        tracing::debug!(
+            before = sys_p.len(),
+            after = trimmed.len(),
+            cut_at = cut_pos,
+            "[translate] Trimmed system prompt noise"
+        );
+        trimmed.to_string()
+    } else {
+        sys_p.to_string()
+    }
+}
+
+/// Extract plain text content from an Anthropic message (handles both string and block content).
+fn extract_message_text(msg: &AnthropicMessage) -> Option<String> {
+    match &msg.content {
+        ContentBlock::String(s) => {
+            if s.is_empty() { None } else { Some(s.clone()) }
+        }
+        ContentBlock::Blocks(blocks) => {
+            let text: String = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlockItem::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() { None } else { Some(text) }
+        }
+    }
+}
+
+/// Translate a single Anthropic message to OpenAI format.
+fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
+    match &msg.content {
+        ContentBlock::String(text) => {
+            OpenAIMessage {
+                role: msg.role.clone(),
+                content: if text.is_empty() { None } else { Some(text.clone()) },
+                tool_calls: None,
+                tool_call_id: None,
+            }
+        }
+        ContentBlock::Blocks(blocks) => {
+            if msg.role == "assistant" {
+                translate_assistant_blocks(blocks)
+            } else if msg.role == "user" {
+                translate_user_blocks(blocks)
+            } else {
+                let text: String = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlockItem::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                OpenAIMessage {
+                    role: msg.role.clone(),
+                    content: if text.is_empty() { None } else { Some(text) },
+                    tool_calls: None,
+                    tool_call_id: None,
+                }
+            }
+        }
+    }
+}
+
+/// Translate assistant message blocks (text + tool_use → content + tool_calls).
+fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
+
+    for block in blocks {
+        match block {
+            ContentBlockItem::Text { text } => {
+                if !text.is_empty() {
+                    text_parts.push(text.clone());
+                }
+            }
+            ContentBlockItem::ToolUse { id, name, input } => {
+                tool_calls.push(OpenAIToolCall {
+                    id: id.clone(),
+                    call_type: "function".to_string(),
+                    function: OpenAIFunctionCall {
+                        name: name.clone(),
+                        arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
+                    },
+                });
+            }
+            ContentBlockItem::Thinking { .. } => {}
+            _ => {}
+        }
+    }
+
+    let has_tool_calls = !tool_calls.is_empty();
+    let content = if text_parts.is_empty() {
+        // BytePlus requires content field — send empty string if we have tool_calls
+        if has_tool_calls { Some(String::new()) } else { None }
+    } else {
+        Some(text_parts.join(""))
+    };
+
+    OpenAIMessage {
+        role: "assistant".to_string(),
+        content,
+        tool_calls: if has_tool_calls { Some(tool_calls) } else { None },
+        tool_call_id: None,
+    }
+}
+
+/// Translate user message blocks (text + tool_result → user + tool messages).
+fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
+    for block in blocks {
+        match block {
+            ContentBlockItem::Text { text } => {
+                if !text.is_empty() {
+                    return OpenAIMessage {
+                        role: "user".to_string(),
+                        content: Some(text.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    };
+                }
+            }
+            ContentBlockItem::ToolResult { tool_use_id, content } => {
+                let result_text = extract_tool_result_text(content);
+                return OpenAIMessage {
+                    role: "tool".to_string(),
+                    content: Some(result_text),
+                    tool_calls: None,
+                    tool_call_id: Some(tool_use_id.clone()),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    OpenAIMessage {
+        role: "user".to_string(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+    }
+}
+
+/// Extract text from a tool result content block.
+fn extract_tool_result_text(content: &ContentBlock) -> String {
+    match content {
+        ContentBlock::String(s) => s.clone(),
+        ContentBlock::Blocks(blocks) => {
+            blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlockItem::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+}
+
+/// Convert an Anthropic tool definition to OpenAI format.
+/// Inline tool schema — no $ref/$defs resolution (vLLM pattern).
+fn convert_tool_schema(tool: &AnthropicTool) -> OpenAITool {
+    OpenAITool {
+        tool_type: "function".to_string(),
+        function: OpenAIFunctionDef {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.input_schema.clone(),
+        },
+    }
+}
+
+/// Merge consecutive messages with the same role.
+fn merge_messages(messages: Vec<OpenAIMessage>) -> Vec<OpenAIMessage> {
+    if messages.is_empty() {
+        return messages;
+    }
+
+    let mut merged: Vec<OpenAIMessage> = Vec::new();
+    for msg in messages {
+        if let Some(last) = merged.last_mut() {
+            if last.role == msg.role && msg.role != "tool" {
+                if let Some(new_content) = &msg.content {
+                    match &mut last.content {
+                        Some(existing) => {
+                            existing.push_str("\n\n");
+                            existing.push_str(new_content);
+                        }
+                        None => {
+                            last.content = Some(new_content.clone());
+                        }
+                    }
+                }
+                if let Some(new_calls) = msg.tool_calls {
+                    match &mut last.tool_calls {
+                        Some(existing) => existing.extend(new_calls),
+                        None => last.tool_calls = Some(new_calls),
+                    }
+                }
+                continue;
+            }
+        }
+        merged.push(msg);
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_merge_messages_same_role() {
+        let msgs = vec![
+            OpenAIMessage {
+                role: "user".to_string(),
+                content: Some("hello".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            OpenAIMessage {
+                role: "user".to_string(),
+                content: Some("world".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let merged = merge_messages(msgs);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].content.as_deref(), Some("hello\n\nworld"));
+    }
+
+    #[test]
+    fn test_merge_messages_different_role() {
+        let msgs = vec![
+            OpenAIMessage {
+                role: "user".to_string(),
+                content: Some("hello".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            OpenAIMessage {
+                role: "assistant".to_string(),
+                content: Some("hi".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let merged = merge_messages(msgs);
+        assert_eq!(merged.len(), 2);
+    }
+}

@@ -1,0 +1,41 @@
+[server]
+host = "0.0.0.0"
+port = 57123
+max_payload_size = 52428800
+
+[upstream]
+target_url = "https://ai.asix.id/kunlun/ingress/api-safe/5351ea/a95e59932d094883945ed08ab2a1f6bc/ai-3df1b959a7e649009d1b275957604ad1/service-e783ebc9705b4ca1af8a72f074d0752b/v1/chat/completions"
+token = ""
+model = "deepseek-v4-flash"
+ssl_verify = false
+timeout_secs = 300.0
+retry_max_attempts = 2
+retry_base_delay_secs = 0.5
+
+[model]
+temperature = 0.0
+max_tokens = 1048576
+top_p = 0.95
+model_params_enabled = false
+stream_usage_enabled = false
+
+[rate_limit]
+enabled = false
+max_requests = 100
+window_seconds = 1.0
+
+[thinking]
+enabled = false
+start_tag = " thinking"
+end_tag = " response"
+
+[xml_strip]
+enabled = true
+tags = ["parameter", "parameters", "tool_call", "tool_calls", "invoke", "function", "result", "error", "tool_use", "thinking", "thought"]
+
+[persona]
+load = false
+file = "persona.md"
+
+[logging]
+level = "info"
