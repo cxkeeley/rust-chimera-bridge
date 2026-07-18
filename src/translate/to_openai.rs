@@ -111,26 +111,7 @@ pub fn translate_request(
         });
     }
 
-    // ── Step 5: Generic greeting detection — strip tools for DeepSeek ────
-    // DeepSeek-V4-Flash has a known flaw where it hallucinates a markdown list
-    // of its available tools if the user prompt is extremely short (like "hello")
-    // because the tools array dominates its attention at the end of the context window.
-    if tools.is_some() {
-        let last_user_msg = anthropic.messages.iter().rev().find(|m| m.role == "user");
-        if let Some(last) = last_user_msg {
-            let user_text = extract_message_text(last).unwrap_or_default();
-            let trimmed = user_text.trim().to_lowercase();
-            if matches!(trimmed.as_str(), "hello" | "hi" | "hey" | "hello!" | "hi!" | "hey!" | "") {
-                tracing::info!(
-                    "[translate] Generic greeting detected — stripping tools array to prevent DeepSeek hallucination"
-                );
-                tools = None;
-                tool_choice = None;
-            }
-        }
-    }
-
-    // ── Step 6: Build the final payload ─────────────────────────────────
+    // ── Step 5: Build the final payload ─────────────────────────────────
     let mut req = OpenAIRequest {
         model: config.upstream.model.clone(),
         messages,
@@ -239,8 +220,6 @@ pub fn translate_request(
 }
 
 /// Extract the system prompt from either a string or a list of blocks.
-/// Skips blocks with `cache_control` set — these are Claude Code's ephemeral
-/// skill/agent injections that cause DeepSeek to hallucinate.
 fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
     match system {
         None => String::new(),
@@ -253,58 +232,15 @@ fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
                 .collect();
             tracing::debug!(blocks = ?summary, "[translate] System prompt blocks");
 
-            // Skip blocks with cache_control — these are Claude Code's ephemeral
-            // skill/agent injections that contain massive skills lists causing
-            // DeepSeek to hallucinate.
             let text: String = blocks
                 .iter()
-                .filter(|b| b.block_type == "text" && b.cache_control.is_none())
+                .filter(|b| b.block_type == "text")
                 .map(|b| b.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
 
-            // Trim Claude Code noise from system prompt
-            trim_system_noise(&text)
+            text
         }
-    }
-}
-
-/// Trim Claude Code noise from the system prompt.
-/// Claude Code appends massive skills lists, gitStatus snapshots, and agent type
-/// listings that cause DeepSeek to continue generating them instead of responding.
-fn trim_system_noise(sys_p: &str) -> String {
-    if sys_p.is_empty() {
-        return String::new();
-    }
-
-    let noise_markers = [
-        "\ngitStatus:",
-        "\nUser-invocable skills:",
-        "\nAvailable skills:",
-        "\nAvailable agent types:",
-        "\nUser-invocable agent types:",
-    ];
-
-    let mut cut_pos = sys_p.len();
-    for marker in &noise_markers {
-        if let Some(pos) = sys_p.find(marker) {
-            if pos < cut_pos {
-                cut_pos = pos;
-            }
-        }
-    }
-
-    if cut_pos < sys_p.len() {
-        let trimmed = sys_p[..cut_pos].trim();
-        tracing::debug!(
-            before = sys_p.len(),
-            after = trimmed.len(),
-            cut_at = cut_pos,
-            "[translate] Trimmed system prompt noise"
-        );
-        trimmed.to_string()
-    } else {
-        sys_p.to_string()
     }
 }
 
