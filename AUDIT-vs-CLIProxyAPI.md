@@ -11,7 +11,7 @@
 | Aspect | CLIProxyAPI (Go) | rust_chimera_bridge (Rust) |
 |--------|-----------------|---------------------------|
 | **Direction** | Bidirectional (Claude↔OpenAI, OpenAI→Claude) | **Unidirectional** — Claude→OpenAI only |
-| **Protocol** | HTTP + SSE + WebSocket | HTTP + SSE only |
+| **Protocol** | HTTP + SSE + WebSocket (Gemini/AI Studio relay only) | HTTP + SSE |
 | **Auth** | Full OAuth (Claude Code, Codex, Gemini, Grok) | Static Bearer token only |
 | **Multi-account** | Round-robin load balancing | Single upstream |
 | **Plugin system** | Full SDK (executors, translators, watchers) | None |
@@ -95,7 +95,7 @@
 | Docker support | ✅ | ✅ | ✅ Match |
 | **OAuth authentication** | ✅ | ❌ | ❌ **GAP** |
 | **Multi-account load balancing** | ✅ | ❌ | ❌ **GAP** |
-| **WebSocket support** | ✅ | ❌ | ❌ **GAP** |
+| **WebSocket support** | ✅ (Gemini/AI Studio relay only) | ❌ | ❌ **N/A for Claude→OpenAI** |
 | **Plugin system** | ✅ | ❌ | ❌ **GAP** |
 | **Management API** | ✅ | ❌ | ❌ **GAP** |
 | **Usage statistics** | ✅ | ❌ | ❌ **GAP** |
@@ -129,9 +129,10 @@
 | 6 | **Top-P parameter** | Request Translation | 🟢 LOW | Small | Passthrough field |
 | 7 | **Stop sequences** | Request Translation | 🟢 LOW | Small | Passthrough field |
 | 8 | **OAuth / multi-account** | Infrastructure | 🔴 HIGH | Very Large | Separate project scope |
-| 9 | **WebSocket** | Infrastructure | 🟡 MED | Large | Separate project scope |
-| 10 | **Plugin system** | Infrastructure | 🟢 LOW | Very Large | Separate project scope |
-| 11 | **Management API** | Infrastructure | 🟢 LOW | Large | Separate project scope |
+| 9 | **Plugin system** | Infrastructure | 🟢 LOW | Very Large | Separate project scope |
+| 10 | **Management API** | Infrastructure | 🟢 LOW | Large | Separate project scope |
+
+> **Note on WebSocket:** CLIProxyAPI's WebSocket support (`/v1/ws`) is a relay for **Gemini/AI Studio** provider connections — external clients connect via WebSocket and proxy requests through. It is not part of the core Claude↔OpenAI translation path and is **not needed** for the bridge's use case (Claude Code → OpenAI-compatible upstream). The bridge already handles the core path via HTTP SSE streaming.
 
 ---
 
