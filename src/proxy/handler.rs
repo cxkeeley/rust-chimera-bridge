@@ -36,7 +36,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
 }
 
-/// POST /v1/messages — main proxy handler.
+/// POST /v1/messages — main proxy handler (supports both streaming and non-streaming).
 pub async fn proxy_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -49,11 +49,13 @@ pub async fn proxy_handler(
         .map(|s| s.to_string());
 
     let request_id = Uuid::new_v4().to_string()[..8].to_string();
+    let is_streaming = payload.stream.unwrap_or(true);
     tracing::info!(
-        "[handler] POST /v1/messages — request_id={}, messages={}, tools={}, anthropic_beta={:?}",
+        "[handler] POST /v1/messages — request_id={}, messages={}, tools={}, stream={}, anthropic_beta={:?}",
         request_id,
         payload.messages.len(),
         payload.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+        is_streaming,
         anthropic_beta,
     );
 
@@ -78,6 +80,20 @@ pub async fn proxy_handler(
     let tools_list = build_tools_list(&payload.tools);
     let upstream_req = translate_request(payload, &state.config, &state.persona);
 
+    if is_streaming {
+        handle_streaming_response(state, upstream_req, tools_list, anthropic_beta).await
+    } else {
+        handle_nonstreaming_response(state, upstream_req, tools_list, anthropic_beta).await
+    }
+}
+
+/// Handle a streaming response — emit SSE events as they arrive from upstream.
+async fn handle_streaming_response(
+    state: AppState,
+    upstream_req: OpenAIRequest,
+    tools_list: HashMap<String, String>,
+    anthropic_beta: Option<String>,
+) -> Response {
     // ── Create SSE channel ───────────────────────────────────────────────
     let (tx, rx) = mpsc::unbounded_channel::<String>();
 
@@ -131,6 +147,164 @@ pub async fn proxy_handler(
         .header(header::CONNECTION, "keep-alive")
         .body(axum::body::Body::from_stream(stream))
         .unwrap()
+}
+
+/// Handle a non-streaming response — accumulate all chunks, return a single JSON response.
+async fn handle_nonstreaming_response(
+    state: AppState,
+    upstream_req: OpenAIRequest,
+    tools_list: HashMap<String, String>,
+    anthropic_beta: Option<String>,
+) -> Response {
+    // ── Create SSE channel for internal accumulation ─────────────────────
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    // ── Spawn accumulation task ──────────────────────────────────────────
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        let result = AssertUnwindSafe(start_proxy_stream(
+            upstream_req,
+            &state_clone.config,
+            &state_clone.circuit_breaker,
+            state_clone.http_client,
+            tx.clone(),
+            tools_list,
+            anthropic_beta,
+        ))
+        .catch_unwind()
+        .await;
+
+        if let Err(panic_err) = result {
+            let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = panic_err.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Unknown panic in stream task".to_string()
+            };
+            tracing::error!("[nonstream] PANIC: {}", msg);
+            let error_events = vec![
+                SseEvent::Error { message: format!("Internal error: {}", msg) },
+                SseEvent::ContentBlockStop { index: 0 },
+                SseEvent::MessageDelta {
+                    stop_reason: "end_turn".to_string(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                SseEvent::MessageStop,
+            ];
+            send_events(&tx, &error_events);
+        }
+    });
+
+    // ── Accumulate all SSE events into a non-streaming response ──────────
+    let mut accumulated = String::new();
+    while let Some(event) = rx.recv().await {
+        accumulated.push_str(&event);
+    }
+
+    // Parse the accumulated SSE events into a non-streaming Anthropic response
+    let nonstream_response = build_nonstream_response(&accumulated);
+
+    Json(nonstream_response).into_response()
+}
+
+/// Build a non-streaming Anthropic response from accumulated SSE events.
+fn build_nonstream_response(accumulated_sse: &str) -> Value {
+    let mut content_blocks: Vec<Value> = Vec::new();
+    let mut stop_reason: Option<String> = None;
+    let mut input_tokens: u32 = 0;
+    let mut output_tokens: u32 = 0;
+    let mut model: Option<String> = None;
+    let mut msg_id: Option<String> = None;
+
+    for line in accumulated_sse.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match event_type {
+                    "message_start" => {
+                        if let Some(msg) = event.get("message") {
+                            msg_id = msg.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            model = msg.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            if let Some(usage) = msg.get("usage") {
+                                input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        if let Some(block) = event.get("content_block") {
+                            content_blocks.push(block.clone());
+                        }
+                    }
+                    "content_block_delta" => {
+                        if let Some(delta) = event.get("delta") {
+                            if let Some(_idx) = event.get("index").and_then(|v| v.as_u64()) {
+                                // Merge delta into the last content block of matching type
+                                if let Some(last_block) = content_blocks.last_mut() {
+                                    if let Some(delta_type) = delta.get("type").and_then(|v| v.as_str()) {
+                                        match delta_type {
+                                            "text_delta" => {
+                                                if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
+                                                    let existing = last_block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                                    let merged = format!("{}{}", existing, text);
+                                                    last_block["text"] = Value::String(merged);
+                                                }
+                                            }
+                                            "thinking_delta" => {
+                                                if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                                    let existing = last_block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                                                    let merged = format!("{}{}", existing, text);
+                                                    last_block["thinking"] = Value::String(merged);
+                                                }
+                                            }
+                                            "input_json_delta" => {
+                                                if let Some(json) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                                    let existing = last_block.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                                                    let merged = format!("{}{}", existing, json);
+                                                    // Try to parse as JSON
+                                                    if let Ok(parsed) = serde_json::from_str::<Value>(&merged) {
+                                                        last_block["input"] = parsed;
+                                                    } else {
+                                                        last_block["input"] = Value::String(merged);
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(delta) = event.get("delta") {
+                            stop_reason = delta.get("stop_reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        }
+                        if let Some(usage) = event.get("usage") {
+                            input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(input_tokens as u64) as u32;
+                            output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    serde_json::json!({
+        "id": msg_id.unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().to_string().replace('-', ""))),
+        "type": "message",
+        "role": "assistant",
+        "model": model.unwrap_or_else(|| "unknown".to_string()),
+        "content": content_blocks,
+        "stop_reason": stop_reason.unwrap_or_else(|| "end_turn".to_string()),
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens
+        }
+    })
 }
 
 /// GET / — root status.
