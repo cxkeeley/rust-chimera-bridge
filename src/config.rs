@@ -85,14 +85,14 @@ pub struct LoggingConfig {
 // ── Defaults ────────────────────────────────────────────────────────────────
 
 fn default_host() -> String { "0.0.0.0".to_string() }
-fn default_port() -> u16 { 57124 }
+fn default_port() -> u16 { 57123 }
 fn default_max_payload() -> usize { 52_428_800 }
 fn default_model_name() -> String { "deepseek-v4-flash".to_string() }
 fn default_true() -> bool { true }
 fn default_timeout() -> f64 { 300.0 }
 fn default_retry_attempts() -> u32 { 2 }
 fn default_retry_delay() -> f64 { 0.5 }
-fn default_max_tokens() -> u32 { 1_048_576 }
+fn default_max_tokens() -> u32 { 262_144 }
 fn default_rl_requests() -> u32 { 100 }
 fn default_rl_window() -> f64 { 1.0 }
 fn default_persona_file() -> String { "persona.md".to_string() }

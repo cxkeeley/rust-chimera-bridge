@@ -1,0 +1,23 @@
+services:
+  rust-chimera-bridge:
+    build: .
+    container_name: rust-chimera-bridge
+    ports:
+      - '57123:57123'
+    env_file:
+      - .env
+    restart: unless-stopped
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:57123/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
