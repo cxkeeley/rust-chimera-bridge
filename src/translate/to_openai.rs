@@ -136,9 +136,17 @@ pub fn translate_request(
         messages,
         stream: true,
         temperature: Some(anthropic.temperature.unwrap_or(config.model.temperature)),
+        top_p: anthropic.top_p,
         max_tokens: Some(anthropic.max_tokens.unwrap_or(config.model.max_tokens)),
         tools,
         tool_choice,
+        stop: anthropic.stop_sequences.map(|seqs| {
+            if seqs.len() == 1 {
+                Value::String(seqs.into_iter().next().unwrap())
+            } else {
+                Value::Array(seqs.into_iter().map(Value::String).collect())
+            }
+        }),
         user: None,
         reasoning_effort: None,
         parallel_tool_calls: None,
@@ -160,6 +168,45 @@ pub fn translate_request(
         if ["low", "medium", "high"].contains(&effort.as_str()) {
             tracing::debug!(effort = %effort, "[translate] Mapped effort → reasoning_effort");
             req.reasoning_effort = Some(effort.clone());
+        }
+    }
+
+    // Map adaptive thinking config (Claude 4.6+) to reasoning_effort
+    if let Some(thinking) = &anthropic.thinking {
+        match thinking.thinking_type.as_str() {
+            "enabled" => {
+                if let Some(budget) = thinking.budget_tokens {
+                    let effort = match budget {
+                        0 => "none".to_string(),
+                        1..=2048 => "low".to_string(),
+                        2049..=8192 => "medium".to_string(),
+                        _ => "high".to_string(),
+                    };
+                    tracing::debug!(budget = budget, effort = %effort, "[translate] Mapped thinking.budget_tokens → reasoning_effort");
+                    req.reasoning_effort = Some(effort);
+                }
+            }
+            "adaptive" | "auto" => {
+                // Check output_config.effort first (Claude 4.6+)
+                if let Some(oc) = &anthropic.output_config {
+                    if let Some(effort) = &oc.effort {
+                        let effort = effort.to_lowercase();
+                        if ["low", "medium", "high", "none", "auto"].contains(&effort.as_str()) {
+                            tracing::debug!(effort = %effort, "[translate] Mapped output_config.effort → reasoning_effort");
+                            req.reasoning_effort = Some(effort);
+                        }
+                    }
+                } else {
+                    // Default to "high" for adaptive thinking without explicit effort
+                    tracing::debug!("[translate] Adaptive thinking without effort — defaulting to high");
+                    req.reasoning_effort = Some("high".to_string());
+                }
+            }
+            "disabled" => {
+                tracing::debug!("[translate] Thinking disabled — setting reasoning_effort=none");
+                req.reasoning_effort = Some("none".to_string());
+            }
+            _ => {}
         }
     }
 
@@ -316,7 +363,7 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
     }
 }
 
-/// Translate assistant message blocks (text + tool_use → content + tool_calls).
+/// Translate assistant message blocks (text + image + tool_use → content + tool_calls).
 fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     let mut text_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
@@ -326,6 +373,18 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
             ContentBlockItem::Text { text } => {
                 if !text.is_empty() {
                     text_parts.push(text.clone());
+                }
+            }
+            ContentBlockItem::Image { source } => {
+                let image_url = if source.source_type == "base64" {
+                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let data = source.data.as_deref().unwrap_or("");
+                    format!("data:{};base64,{}", media_type, data)
+                } else {
+                    source.url.as_deref().unwrap_or("").to_string()
+                };
+                if !image_url.is_empty() {
+                    text_parts.push(format!("[Image: {}]", image_url));
                 }
             }
             ContentBlockItem::ToolUse { id, name, input } => {
@@ -359,18 +418,44 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     }
 }
 
-/// Translate user message blocks (text + tool_result → user + tool messages).
+/// Translate user message blocks (text + image + document + tool_result → user + tool messages).
 fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut _has_media = false;
+
     for block in blocks {
         match block {
             ContentBlockItem::Text { text } => {
                 if !text.is_empty() {
-                    return OpenAIMessage {
-                        role: "user".to_string(),
-                        content: Some(text.clone()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    };
+                    text_parts.push(text.clone());
+                }
+            }
+            ContentBlockItem::Image { source } => {
+                _has_media = true;
+                // Convert Anthropic image to OpenAI image_url format
+                let image_url = if source.source_type == "base64" {
+                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let data = source.data.as_deref().unwrap_or("");
+                    format!("data:{};base64,{}", media_type, data)
+                } else {
+                    source.url.as_deref().unwrap_or("").to_string()
+                };
+                if !image_url.is_empty() {
+                    text_parts.push(format!("[Image: {}]", image_url));
+                }
+            }
+            ContentBlockItem::Document { source } => {
+                _has_media = true;
+                // Convert Anthropic document to inline text representation
+                let doc_url = if source.source_type == "base64" {
+                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let data = source.data.as_deref().unwrap_or("");
+                    format!("data:{};base64,{}", media_type, data)
+                } else {
+                    source.url.as_deref().unwrap_or("").to_string()
+                };
+                if !doc_url.is_empty() {
+                    text_parts.push(format!("[Document: {}]", doc_url));
                 }
             }
             ContentBlockItem::ToolResult { tool_use_id, content } => {
@@ -386,9 +471,15 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         }
     }
 
+    let content = if text_parts.is_empty() {
+        None
+    } else {
+        Some(text_parts.join("\n"))
+    };
+
     OpenAIMessage {
         role: "user".to_string(),
-        content: None,
+        content,
         tool_calls: None,
         tool_call_id: None,
     }

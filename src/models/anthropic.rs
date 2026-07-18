@@ -11,13 +11,36 @@ pub struct AnthropicRequest {
     pub tool_choice: Option<ToolChoice>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub stop_sequences: Option<Vec<String>>,
     pub stream: Option<bool>,
     pub metadata: Option<Value>,
+    pub thinking: Option<ThinkingConfig>,
+    #[serde(default)]
+    pub output_config: Option<OutputConfig>,
 
     // DeepSeek Anthropic API compatibility fields
     pub user_id: Option<String>,
     pub effort: Option<String>,
     pub disable_parallel_tool_use: Option<bool>,
+}
+
+/// Thinking configuration (Claude 4.6+ adaptive thinking).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThinkingConfig {
+    #[serde(rename = "type")]
+    pub thinking_type: String,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+}
+
+/// Output configuration for adaptive thinking (Claude 4.6+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputConfig {
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// A single message in the conversation.
@@ -48,6 +71,10 @@ impl Default for ContentBlock {
 pub enum ContentBlockItem {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: ImageSource },
+    #[serde(rename = "document")]
+    Document { source: DocumentSource },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -64,6 +91,32 @@ pub enum ContentBlockItem {
         thinking: String,
         signature: Option<String>,
     },
+}
+
+/// Source of an image content block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageSource {
+    #[serde(rename = "type")]
+    pub source_type: String,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Source of a document content block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentSource {
+    #[serde(rename = "type")]
+    pub source_type: String,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// The system prompt — can be a plain string or an array of blocks with cache_control.
