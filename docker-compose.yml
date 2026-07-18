@@ -1,5 +1,5 @@
 services:
-  rust-chimera-bridge:
+  bridge:
     build: .
     container_name: rust-chimera-bridge
     ports:
@@ -11,7 +11,7 @@ services:
       - 8.8.8.8
       - 1.1.1.1
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:57123/health"]
+      test: ['CMD', 'curl', '-f', 'http://localhost:57123/health']
       interval: 15s
       timeout: 5s
       retries: 3
