@@ -80,6 +80,15 @@ pub fn translate_request(
     messages = merge_messages(messages);
     tracing::debug!(before = pre_merge, after = messages.len(), "[translate] Messages merged");
 
+    // ── Step 3: Fix missing tool responses ────────────────────────────────
+    // Some open-source models send tool_calls without corresponding tool_results.
+    // Inject "[No response received]" placeholders to prevent Claude Code from
+    // hanging waiting for a response.
+    let injected = fix_missing_tool_responses(&mut messages);
+    if injected > 0 {
+        tracing::warn!("[translate] Injected {} missing tool response(s)", injected);
+    }
+
     // ── Step 4: Convert tools ───────────────────────────────────────────
     let mut tools: Option<Vec<OpenAITool>> = None;
     let mut tool_choice: Option<Value> = None;
@@ -484,6 +493,62 @@ fn merge_messages(messages: Vec<OpenAIMessage>) -> Vec<OpenAIMessage> {
         merged.push(msg);
     }
     merged
+}
+
+/// Scan for assistant messages with tool_calls that have no corresponding
+/// tool response in the following messages. Inject "[No response received]"
+/// placeholders to prevent Claude Code from hanging.
+///
+/// Returns the number of missing responses injected.
+fn fix_missing_tool_responses(messages: &mut Vec<OpenAIMessage>) -> usize {
+    let mut injected = 0;
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i].role == "assistant" {
+            if let Some(tool_calls) = messages[i].tool_calls.as_ref() {
+                if tool_calls.is_empty() {
+                    i += 1;
+                    continue;
+                }
+
+                // Collect tool_call IDs from this assistant message
+                let call_ids: Vec<&str> = tool_calls.iter().filter_map(|tc| Some(tc.id.as_str())).collect();
+
+                // Collect tool response IDs that immediately follow
+                let mut responded_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut insert_pos = i + 1;
+                for j in i + 1..messages.len() {
+                    if messages[j].role == "tool" {
+                        if let Some(ref id) = messages[j].tool_call_id {
+                            responded_ids.insert(id.as_str());
+                        }
+                        insert_pos = j + 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Find missing IDs and inject placeholders
+                let missing: Vec<String> = call_ids.into_iter().filter(|id| !responded_ids.contains(id)).map(|s| s.to_string()).collect();
+                if !missing.is_empty() {
+                    let pos = insert_pos.min(messages.len());
+                    for (offset, id) in missing.iter().enumerate() {
+                        messages.insert(pos + offset, OpenAIMessage {
+                            role: "tool".to_string(),
+                            content: Some("[No response received]".to_string()),
+                            tool_calls: None,
+                            tool_call_id: Some(id.clone()),
+                        });
+                    }
+                    injected += missing.len();
+                    i = insert_pos + missing.len();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    injected
 }
 
 #[cfg(test)]

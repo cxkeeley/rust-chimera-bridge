@@ -23,6 +23,70 @@ fn empty_args_default(name: &str) -> Option<serde_json::Value> {
     }
 }
 
+/// Sanitize tool call arguments to fix bad params from non-Anthropic models.
+/// Currently handles:
+/// - `Read`: clamp `limit` to 2000, convert string numbers to actual numbers,
+///   validate `pages` is only present for PDF files
+fn sanitize_tool_args(name: &str, args: &mut serde_json::Value) {
+    if let Some(obj) = args.as_object_mut() {
+        match name {
+            "Read" => sanitize_read_args(obj),
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_read_args(args: &mut serde_json::Map<String, serde_json::Value>) {
+    // Convert string limit/offset to numbers
+    if let Some(limit) = args.get("limit") {
+        if let Some(s) = limit.as_str() {
+            if let Ok(n) = s.parse::<u32>() {
+                args.insert("limit".to_string(), serde_json::Value::Number(n.into()));
+            }
+        }
+    }
+    if let Some(offset) = args.get("offset") {
+        if let Some(s) = offset.as_str() {
+            if let Ok(n) = s.parse::<i64>() {
+                args.insert("offset".to_string(), serde_json::Value::Number(n.into()));
+            }
+        }
+    }
+
+    // Clamp limit to 2000
+    if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
+        let clamped = limit.min(2000);
+        if clamped != limit {
+            args.insert("limit".to_string(), serde_json::Value::Number(clamped.into()));
+        }
+    }
+
+    // Remove negative offset
+    if let Some(offset) = args.get("offset").and_then(|v| v.as_i64()) {
+        if offset < 0 {
+            args.remove("offset");
+        }
+    }
+
+    // Validate pages: only valid for PDF files
+    if args.contains_key("pages") {
+        let has_pdf = args.get("file_path")
+            .and_then(|v| v.as_str())
+            .map(|p| p.to_lowercase().ends_with(".pdf"))
+            .unwrap_or(false);
+        if !has_pdf {
+            args.remove("pages");
+        } else if let Some(pages) = args.get("pages").and_then(|v| v.as_str()) {
+            // Validate pages format (e.g. "1-5", "3")
+            let valid = pages.len() <= 20 && pages.chars().all(|c| c.is_ascii_digit() || c == '-')
+                && !pages.starts_with('-') && !pages.ends_with('-');
+            if !valid {
+                args.remove("pages");
+            }
+        }
+    }
+}
+
 /// Counter for generating unique tool IDs.
 static TOOL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -265,10 +329,14 @@ pub struct SseTranslator {
     content_blocks_stopped: bool,
     message_delta_sent: bool,
     message_stop_sent: bool,
+    /// Whether the upstream request has thinking/reasoning enabled.
+    /// When true, a minimal thinking placeholder is inserted before tool_use
+    /// blocks if no thinking block is present (required by Anthropic API).
+    thinking_enabled: bool,
 }
 
 impl SseTranslator {
-    pub fn new(tools_list: HashMap<String, String>) -> Self {
+    pub fn new(tools_list: HashMap<String, String>, thinking_enabled: bool) -> Self {
         Self {
             block_index: 0,
             thinking_started: false,
@@ -287,6 +355,7 @@ impl SseTranslator {
             content_blocks_stopped: false,
             message_delta_sent: false,
             message_stop_sent: false,
+            thinking_enabled,
         }
     }
 
@@ -600,6 +669,15 @@ impl SseTranslator {
             None
         };
 
+        // If thinking is enabled and we're about to start a tool_use, pre-compute
+        // the thinking placeholder block index before the mutable borrow.
+        let needs_thinking_placeholder = needs_start && self.thinking_enabled && !self.thinking_started;
+        let think_idx = if needs_thinking_placeholder {
+            Some(self.next_block_index())
+        } else {
+            None
+        };
+
         if let Some(info) = self.active_tools.get_mut(&idx) {
             if let Some(func) = &tc.function {
                 // Only record name until content_block_start has been emitted
@@ -621,6 +699,25 @@ impl SseTranslator {
 
             // Emit tool_use start when both name and ID are available
             if let Some(block_index) = start_block_index {
+                // If thinking is enabled, insert a minimal thinking placeholder
+                // before tool_use. Anthropic API requires a thinking block before
+                // tool_use when thinking mode is active.
+                if let Some(think_block_index) = think_idx {
+                    events.push(SseEvent::ContentBlockStart {
+                        index: think_block_index,
+                        block: ContentBlockStartType::Thinking {
+                            signature: Uuid::new_v4().to_string()[..16].to_string(),
+                        },
+                    });
+                    events.push(SseEvent::ContentBlockDelta {
+                        index: think_block_index,
+                        delta: ContentDeltaType::ThinkingDelta(".".to_string()),
+                    });
+                    events.push(SseEvent::ContentBlockStop {
+                        index: think_block_index,
+                    });
+                }
+
                 info.block_index = block_index;
                 let tool_id = info.tool_id.clone();
                 let name = info.name.clone();
@@ -707,6 +804,9 @@ impl SseTranslator {
                         tracing::debug!("[finalize] Stripped hallucinated 'status' field from {} call", info.name);
                     }
                 }
+
+                // Sanitize tool-specific arguments (clamp limits, fix types, etc.)
+                sanitize_tool_args(&info.name, &mut args);
 
                 // Guard against empty-arg tool calls
                 if args.is_null() || args.as_object().map_or(true, |o| o.is_empty()) {
@@ -846,7 +946,7 @@ mod tests {
 
     #[test]
     fn test_text_content() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         let events = translator.feed_chunk(&make_text_chunk("Hello"));
         assert!(!events.is_empty());
         assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
@@ -855,7 +955,7 @@ mod tests {
 
     #[test]
     fn test_reasoning_content() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         let events = translator.feed_chunk(&make_reasoning_chunk("Let me think..."));
         assert!(!events.is_empty());
         assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
@@ -863,14 +963,14 @@ mod tests {
 
     #[test]
     fn test_finalize_empty() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         let events = translator.finalize(false);
         assert!(events.iter().any(|e| matches!(e, SseEvent::Error { .. })));
     }
 
     #[test]
     fn test_finalize_with_data() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         translator.feed_chunk(&make_text_chunk("Hello"));
         let events = translator.finalize(false);
         assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
@@ -879,7 +979,7 @@ mod tests {
 
     #[test]
     fn test_finish_reason_mapping() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         translator.feed_chunk(&make_text_chunk("Hello"));
         let mut chunk = make_text_chunk("");
         chunk.choices[0].finish_reason = Some("stop".to_string());
@@ -915,7 +1015,7 @@ mod tests {
 
     #[test]
     fn test_handle_done() {
-        let mut translator = SseTranslator::new(HashMap::new());
+        let mut translator = SseTranslator::new(HashMap::new(), false);
         translator.feed_chunk(&make_text_chunk("Hello"));
         let events = translator.handle_done();
         assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
