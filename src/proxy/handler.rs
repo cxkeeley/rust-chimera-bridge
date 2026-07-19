@@ -406,7 +406,7 @@ async fn start_proxy_stream(
         stream_cfg.target_url, config.upstream.model
     );
 
-    let mut translator = SseTranslator::new(tools_list);
+    let mut translator = SseTranslator::new(tools_list, upstream_req.reasoning_effort.as_deref() != Some("none"));
 
     // ── Step 1: Always emit message_start first ──────────────────────────
     let msg_id = Uuid::new_v4().to_string().replace('-', "");
