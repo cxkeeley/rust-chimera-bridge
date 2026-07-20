@@ -248,6 +248,14 @@ fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            // Log full system prompt text for persona refinement (first 10000 chars)
+            let log_text = if text.len() > 10000 { &text[..10000] } else { &text };
+            tracing::debug!(
+                sys_len = text.len(),
+                sys_preview = %log_text,
+                "[translate] System prompt full text"
+            );
+
             text
         }
     }
