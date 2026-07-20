@@ -22,3 +22,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Docs (contains API keys & credentials)
+docs/
