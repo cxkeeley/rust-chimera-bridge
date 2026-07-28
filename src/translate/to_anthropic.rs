@@ -272,7 +272,48 @@ impl SseTranslator {
     pub fn feed_chunk(&mut self, chunk: &OpenAIStreamChunk) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
+        // Handle usage information — read from every chunk before checking
+        // choices, because the upstream may send usage in a final chunk that
+        // has no choices array (just usage data). Mirrors dev branch behavior.
+        if let Some(ref usage) = chunk.usage {
+            let mut pt = 0u32;
+            let mut ct = 0u32;
+            let mut cached = 0u32;
+
+            if let Some(prompt) = usage.prompt_tokens {
+                pt = prompt;
+            }
+            if let Some(completion) = usage.completion_tokens {
+                ct = completion;
+            }
+            if let Some(ref details) = usage.prompt_tokens_details {
+                if let Some(c) = details.cached_tokens {
+                    cached = c;
+                }
+            }
+
+            // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
+            if cached > 0 {
+                if pt >= cached {
+                    pt -= cached;
+                } else {
+                    pt = 0;
+                }
+            }
+
+            self.input_tokens = pt;
+            self.output_tokens = ct;
+            self.cached_tokens = cached;
+        }
+
         if chunk.choices.is_empty() {
+            // No choices in this chunk — may be a usage-only chunk.
+            // Emit message_delta if we have both finish_reason and usage.
+            if self.upstream_finish_reason.is_some() && !self.message_delta_sent
+                && (self.input_tokens > 0 || self.output_tokens > 0)
+            {
+                self.emit_message_delta(&mut events);
+            }
             return events;
         }
 
@@ -438,44 +479,14 @@ impl SseTranslator {
             }
         }
 
-        // Handle usage information — read from every chunk (the upstream may
-        // send usage in a separate chunk before or without finish_reason).
-        // Mirrors main branch behavior: always capture usage data, but only
-        // emit message_delta when finish_reason is known.
-        if let Some(ref usage) = chunk.usage {
-            let mut pt = 0u32;
-            let mut ct = 0u32;
-            let mut cached = 0u32;
-
-            if let Some(prompt) = usage.prompt_tokens {
-                pt = prompt;
-            }
-            if let Some(completion) = usage.completion_tokens {
-                ct = completion;
-            }
-            if let Some(ref details) = usage.prompt_tokens_details {
-                if let Some(c) = details.cached_tokens {
-                    cached = c;
-                }
-            }
-
-            // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
-            if cached > 0 {
-                if pt >= cached {
-                    pt -= cached;
-                } else {
-                    pt = 0;
-                }
-            }
-
-            self.input_tokens = pt;
-            self.output_tokens = ct;
-            self.cached_tokens = cached;
-
-            // Only emit message_delta when finish_reason is known
-            if self.upstream_finish_reason.is_some() {
-                self.emit_message_delta(&mut events);
-            }
+        // Emit message_delta only when both finish_reason AND usage are known.
+        // The upstream sends finish_reason and usage in separate chunks, so we
+        // wait until a chunk arrives that has both (or usage arrives after
+        // finish_reason was already set). Mirrors dev branch behavior exactly.
+        if self.upstream_finish_reason.is_some() && !self.message_delta_sent
+            && (self.input_tokens > 0 || self.output_tokens > 0)
+        {
+            self.emit_message_delta(&mut events);
         }
 
         events
