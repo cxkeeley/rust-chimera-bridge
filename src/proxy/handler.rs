@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use axum::{
     extract::State,
     http::{StatusCode, header},
@@ -30,6 +31,64 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub persona: Option<String>,
     pub http_client: reqwest::Client,
+}
+
+// ── Retry Logic ──────────────────────────────────────────────────────────────
+
+/// HTTP status codes that are retryable (transient server/network errors).
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Determine if an error from reqwest is retryable.
+/// Connection errors, timeouts, and DNS failures are retryable.
+/// Client errors (4xx except 408/429) are not.
+fn is_retryable_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() || err.is_request() {
+        return true;
+    }
+    if let Some(status) = err.status() {
+        return is_retryable_status(status);
+    }
+    // Builder errors, redirect policy errors, etc. are not retryable
+    false
+}
+
+/// Calculate retry delay with exponential backoff and jitter.
+/// delay = base_delay * 2^attempt + jitter (±25%)
+/// Capped at max_delay.
+fn retry_delay(attempt: u32, base_delay: f64, max_delay: f64) -> Duration {
+    let delay = base_delay * 2_f64.powi(attempt as i32);
+    let jitter_range = delay * 0.25;
+    // Simple deterministic jitter using attempt as seed to avoid std::rand dependency
+    let jitter = jitter_range * (if attempt.is_multiple_of(2) { 0.7 } else { -0.3 });
+    let actual = (delay + jitter).clamp(0.1, max_delay);
+    Duration::from_secs_f64(actual)
+}
+
+/// Build the upstream request headers and body, returning a reqwest::RequestBuilder.
+fn build_upstream_request(
+    http_client: &reqwest::Client,
+    config: &Config,
+    payload_json: &str,
+    anthropic_beta: &Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut req_builder = http_client
+        .post(&config.upstream.target_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .header("User-Agent", "cli-proxy-openai-compat")
+        .header("Cache-Control", "no-cache");
+
+    if !config.upstream.token.is_empty() {
+        req_builder = req_builder.header("Authorization", format!("Bearer {}", config.upstream.token));
+    }
+
+    if let Some(ref beta) = anthropic_beta {
+        req_builder = req_builder.header("anthropic-beta", beta);
+    }
+
+    req_builder.body(payload_json.to_string())
 }
 
 /// POST /v1/messages — main proxy handler (supports both streaming and non-streaming).
@@ -125,89 +184,115 @@ async fn handle_nonstreaming_response(
     tools_list: HashMap<String, String>,
     anthropic_beta: Option<String>,
 ) -> Response {
-    // Build the upstream request
     let payload_json = serde_json::to_string(&upstream_req).unwrap_or_default();
+    let max_attempts = state.config.upstream.retry_max_attempts.max(1);
+    let base_delay = state.config.upstream.retry_base_delay_secs.max(0.1);
+    let max_delay = state.config.upstream.retry_max_delay_secs.max(1.0);
 
-    // Check circuit breaker
-    if !state.circuit_breaker.can_request().await {
-        tracing::warn!("[handler] Circuit breaker is OPEN — rejecting request");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": {
-                    "message": "Upstream circuit breaker is open",
-                    "code": "circuit_breaker_open"
+    for attempt in 0..max_attempts {
+        // Check circuit breaker before each attempt
+        if !state.circuit_breaker.can_request().await {
+            tracing::warn!("[handler] Circuit breaker is OPEN — rejecting request");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "Upstream circuit breaker is open",
+                        "code": "circuit_breaker_open"
+                    }
+                })),
+            ).into_response();
+        }
+
+        let req_builder = build_upstream_request(
+            &state.http_client,
+            &state.config,
+            &payload_json,
+            &anthropic_beta,
+        );
+
+        match req_builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    if attempt + 1 < max_attempts && is_retryable_status(status) {
+                        let delay = retry_delay(attempt, base_delay, max_delay);
+                        tracing::warn!(
+                            "[handler] Upstream error: status={}, attempt={}/{}, retrying in {:?}",
+                            status, attempt + 1, max_attempts, delay,
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    state.circuit_breaker.record_failure().await;
+                    let error_text = resp.text().await.unwrap_or_default();
+                    tracing::error!(
+                        "[handler] Upstream error: status={}, body={}",
+                        status, error_text,
+                    );
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": {
+                                "message": format!("Upstream error: {}", status),
+                                "code": "upstream_error"
+                            }
+                        })),
+                    ).into_response();
                 }
-            })),
-        ).into_response();
-    }
 
-    // Build the upstream request
-    let mut req_builder = state.http_client
-        .post(&state.config.upstream.target_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("User-Agent", "cli-proxy-openai-compat")
-        .header("Cache-Control", "no-cache");
+                state.circuit_breaker.record_success().await;
 
-    if !state.config.upstream.token.is_empty() {
-        req_builder = req_builder.header("Authorization", format!("Bearer {}", state.config.upstream.token));
-    }
+                // Collect all SSE data
+                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let body_str = String::from_utf8_lossy(&body_bytes);
 
-    // Forward anthropic-beta header for prompt caching support
-    if let Some(ref beta) = anthropic_beta {
-        req_builder = req_builder.header("anthropic-beta", beta);
-    }
+                // Build non-streaming response
+                let response = build_nonstream_response(&body_str, &tools_list);
 
-    let req_builder = req_builder.body(payload_json.clone());
-
-    // Send the request
-    match req_builder.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if !status.is_success() {
+                return (
+                    StatusCode::OK,
+                    Json(response),
+                ).into_response();
+            }
+            Err(e) => {
+                if attempt + 1 < max_attempts && is_retryable_error(&e) {
+                    let delay = retry_delay(attempt, base_delay, max_delay);
+                    tracing::warn!(
+                        "[handler] Upstream request failed: attempt={}/{}, retrying in {:?}: {:?}",
+                        attempt + 1, max_attempts, delay, e,
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 state.circuit_breaker.record_failure().await;
-                let error_text = resp.text().await.unwrap_or_default();
-                tracing::error!("[handler] Upstream error: status={}, body={}", status, error_text);
+                tracing::error!(
+                    "[handler] Upstream request failed after {} attempts: {:?}",
+                    max_attempts, e,
+                );
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "error": {
-                            "message": format!("Upstream error: {}", status),
+                            "message": format!("Upstream request failed: {}", e),
                             "code": "upstream_error"
                         }
                     })),
                 ).into_response();
             }
-
-            state.circuit_breaker.record_success().await;
-
-            // Collect all SSE data
-            let body_bytes = resp.bytes().await.unwrap_or_default();
-            let body_str = String::from_utf8_lossy(&body_bytes);
-
-            // Build non-streaming response
-            let response = build_nonstream_response(&body_str, &tools_list);
-
-            (
-                StatusCode::OK,
-                Json(response),
-            ).into_response()
-        }
-        Err(e) => {
-            state.circuit_breaker.record_failure().await;
-            tracing::error!("[handler] Upstream request failed: {:?}", e);
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": {
-                        "message": format!("Upstream request failed: {}", e),
-                        "code": "upstream_error"
-                    }
-                })),
-            ).into_response()
         }
     }
+
+    // Should never reach here, but just in case
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({
+            "error": {
+                "message": "Upstream request failed after all retries",
+                "code": "upstream_error"
+            }
+        })),
+    ).into_response()
 }
 
 /// Build a non-streaming Anthropic response from accumulated SSE data.
@@ -285,6 +370,7 @@ pub async fn metrics_handler(State(state): State<AppState>) -> String {
 }
 
 /// Start the upstream proxy stream and translate SSE events.
+/// Retries the initial HTTP request on transient errors with exponential backoff.
 async fn start_proxy_stream(
     upstream_req: OpenAIRequest,
     config: &Config,
@@ -295,42 +381,70 @@ async fn start_proxy_stream(
     anthropic_beta: Option<String>,
 ) -> Result<(), String> {
     let payload_json = serde_json::to_string(&upstream_req).map_err(|e| format!("Serialization error: {}", e))?;
+    let max_attempts = config.upstream.retry_max_attempts.max(1);
+    let base_delay = config.upstream.retry_base_delay_secs.max(0.1);
+    let max_delay = config.upstream.retry_max_delay_secs.max(1.0);
 
-    // Check circuit breaker
-    if !circuit_breaker.can_request().await {
-        return Err("Circuit breaker is open".to_string());
-    }
+    // Retry loop for the initial HTTP request
+    let resp = 'retry: {
+        let mut last_error = None;
+        for attempt in 0..max_attempts {
+            // Check circuit breaker before each attempt
+            if !circuit_breaker.can_request().await {
+                return Err("Circuit breaker is open".to_string());
+            }
 
-    // Build the upstream request
-    let mut req_builder = http_client
-        .post(&config.upstream.target_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("User-Agent", "cli-proxy-openai-compat")
-        .header("Cache-Control", "no-cache");
+            let req_builder = build_upstream_request(
+                &http_client,
+                config,
+                &payload_json,
+                &anthropic_beta,
+            );
 
-    if !config.upstream.token.is_empty() {
-        req_builder = req_builder.header("Authorization", format!("Bearer {}", config.upstream.token));
-    }
-
-    // Forward anthropic-beta header for prompt caching support
-    if let Some(ref beta) = anthropic_beta {
-        req_builder = req_builder.header("anthropic-beta", beta);
-    }
-
-    let req_builder = req_builder.body(payload_json);
-
-    // Send the request
-    let resp = req_builder.send().await.map_err(|e| format!("Upstream request failed: {}", e))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        circuit_breaker.record_failure().await;
-        let error_text = resp.text().await.unwrap_or_default();
-        return Err(format!("Upstream error: status={}, body={}", status, error_text));
-    }
-
-    circuit_breaker.record_success().await;
+            match req_builder.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        if attempt + 1 < max_attempts && is_retryable_status(status) {
+                            let delay = retry_delay(attempt, base_delay, max_delay);
+                            tracing::warn!(
+                                "[handler] Stream upstream error: status={}, attempt={}/{}, retrying in {:?}",
+                                status, attempt + 1, max_attempts, delay,
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        circuit_breaker.record_failure().await;
+                        let error_text = response.text().await.unwrap_or_default();
+                        return Err(format!("Upstream error: status={}, body={}", status, error_text));
+                    }
+                    circuit_breaker.record_success().await;
+                    break 'retry response;
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                    if attempt + 1 < max_attempts && is_retryable_error(last_error.as_ref().unwrap()) {
+                        let delay = retry_delay(attempt, base_delay, max_delay);
+                        tracing::warn!(
+                            "[handler] Stream upstream request failed: attempt={}/{}, retrying in {:?}: {:?}",
+                            attempt + 1, max_attempts, delay, last_error.as_ref().unwrap(),
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    circuit_breaker.record_failure().await;
+                    return Err(format!(
+                        "Upstream request failed after {} attempts: {}",
+                        max_attempts, last_error.as_ref().unwrap(),
+                    ));
+                }
+            }
+        }
+        return Err(last_error.map_or(
+            "Upstream request failed after all retries".to_string(),
+            |e| format!("Upstream request failed after {} attempts: {}", max_attempts, e),
+        ));
+    };
 
     // Create the SSE translator with the model name
     let mut translator = SseTranslator::new(tools_list, config.upstream.model.clone());

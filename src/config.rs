@@ -40,10 +40,14 @@ pub struct UpstreamConfig {
     pub ssl_verify: bool,
     #[serde(default = "default_timeout")]
     pub timeout_secs: f64,
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: f64,
     #[serde(default = "default_retry_attempts")]
     pub retry_max_attempts: u32,
     #[serde(default = "default_retry_delay")]
     pub retry_base_delay_secs: f64,
+    #[serde(default = "default_retry_max_delay")]
+    pub retry_max_delay_secs: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -90,8 +94,10 @@ fn default_max_payload() -> usize { 52_428_800 }
 fn default_model_name() -> String { "deepseek-v4-flash".to_string() }
 fn default_true() -> bool { true }
 fn default_timeout() -> f64 { 300.0 }
+fn default_connect_timeout() -> f64 { 30.0 }
 fn default_retry_attempts() -> u32 { 2 }
 fn default_retry_delay() -> f64 { 0.5 }
+fn default_retry_max_delay() -> f64 { 30.0 }
 fn default_max_tokens() -> u32 { 262_144 }
 fn default_rl_requests() -> u32 { 100 }
 fn default_rl_window() -> f64 { 1.0 }
@@ -134,11 +140,17 @@ impl Config {
         if let Ok(val) = std::env::var("BRIDGE_UPSTREAM_TIMEOUT") {
             if let Ok(v) = val.parse() { config.upstream.timeout_secs = v; }
         }
+        if let Ok(val) = std::env::var("BRIDGE_CONNECT_TIMEOUT") {
+            if let Ok(v) = val.parse() { config.upstream.connect_timeout_secs = v; }
+        }
         if let Ok(val) = std::env::var("BRIDGE_RETRY_MAX_ATTEMPTS") {
             if let Ok(v) = val.parse() { config.upstream.retry_max_attempts = v; }
         }
         if let Ok(val) = std::env::var("BRIDGE_RETRY_BASE_DELAY") {
             if let Ok(v) = val.parse() { config.upstream.retry_base_delay_secs = v; }
+        }
+        if let Ok(val) = std::env::var("BRIDGE_RETRY_MAX_DELAY") {
+            if let Ok(v) = val.parse() { config.upstream.retry_max_delay_secs = v; }
         }
         if let Ok(val) = std::env::var("BRIDGE_MAX_PAYLOAD_SIZE") {
             if let Ok(v) = val.parse() { config.server.max_payload_size = v; }
@@ -192,8 +204,10 @@ impl Default for Config {
                 model: default_model_name(),
                 ssl_verify: default_true(),
                 timeout_secs: default_timeout(),
+                connect_timeout_secs: default_connect_timeout(),
                 retry_max_attempts: default_retry_attempts(),
                 retry_base_delay_secs: default_retry_delay(),
+                retry_max_delay_secs: default_retry_max_delay(),
             },
             model: ModelConfig {
                 temperature: 0.0,

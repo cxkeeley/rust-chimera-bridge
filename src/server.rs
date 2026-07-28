@@ -29,6 +29,9 @@ pub fn create_app(config: Arc<Config>, persona: Option<String>) -> Router {
     // sockets and goroutines on every stream.
     let http_client = reqwest::Client::builder()
         .danger_accept_invalid_certs(!config.upstream.ssl_verify)
+        // Separate connect timeout so slow TCP handshakes don't eat the
+        // full request timeout budget (mirrors CLIProxyAPI's behavior).
+        .connect_timeout(std::time::Duration::from_secs_f64(config.upstream.connect_timeout_secs))
         .timeout(std::time::Duration::from_secs_f64(config.upstream.timeout_secs))
         .pool_max_idle_per_host(config.upstream.retry_max_attempts as usize * 4)
         .pool_idle_timeout(std::time::Duration::from_secs(90))
