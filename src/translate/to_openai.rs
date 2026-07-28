@@ -9,12 +9,52 @@ use crate::models::openai::{
     OpenAIFunctionDef,
 };
 
+/// Convert a thinking budget to a reasoning_effort level.
+/// Mirrors CLIProxyAPI's thinking.ConvertBudgetToLevel exactly.
+fn convert_budget_to_level(budget: i64) -> Option<&'static str> {
+    match budget {
+        i64::MIN..=-2 => None,
+        -1 => Some("auto"),
+        0 => Some("none"),
+        1..=512 => Some("minimal"),
+        513..=1024 => Some("low"),
+        1025..=8192 => Some("medium"),
+        8193..=24576 => Some("high"),
+        _ => Some("xhigh"),
+    }
+}
+
+/// Check if text is the Claude Code attribution/billing header.
+/// Mirrors CLIProxyAPI's util.IsClaudeCodeAttributionSystemText.
+fn is_claude_code_attribution(text: &str) -> bool {
+    text.trim_start().starts_with("x-anthropic-billing-header:")
+}
+
+/// Normalize object schema properties — ensure `properties` exists for `type: "object"`.
+/// Mirrors CLIProxyAPI's normalizeObjectSchemaProperties.
+fn normalize_schema_properties(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut new_map = map.clone();
+            if new_map.get("type").and_then(|t| t.as_str()) == Some("object") {
+                if !new_map.contains_key("properties") {
+                    new_map.insert("properties".to_string(), Value::Object(serde_json::Map::new()));
+                }
+            }
+            for (key, val) in new_map.clone().iter() {
+                new_map.insert(key.clone(), normalize_schema_properties(val));
+            }
+            Value::Object(new_map)
+        }
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(normalize_schema_properties).collect())
+        }
+        _ => value.clone(),
+    }
+}
+
 /// Translate an Anthropic request to an OpenAI-compatible request.
-/// Follows vLLM's conversion pattern:
-/// 1. Extract system prompt (top-level `system` field + inline `role: system` messages)
-/// 2. Convert content blocks (text→text, image→image_url, tool_use→tool_calls, tool_result→tool)
-/// 3. Map tool_choice (auto→auto, any→required, tool→named function)
-/// 4. Convert tool schemas (input_schema → parameters, inline, no $ref/$defs)
+/// Mirrors CLIProxyAPI's ConvertClaudeRequestToOpenAI exactly.
 pub fn translate_request(
     anthropic: AnthropicRequest,
     config: &Config,
@@ -22,37 +62,28 @@ pub fn translate_request(
 ) -> OpenAIRequest {
     // ── Step 1: Extract system prompt ────────────────────────────────────
     let sys_p = extract_system_prompt(&anthropic.system);
-    tracing::debug!(sys_p_len = sys_p.len(), "[translate] System prompt extracted");
 
     // ── Step 2: Translate messages ──────────────────────────────────────
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let mut system_extra = String::new();
-    tracing::debug!(msg_count = anthropic.messages.len(), "[translate] Translating messages");
 
-    for (i, msg) in anthropic.messages.iter().enumerate() {
+    for msg in &anthropic.messages {
         if msg.role == "system" {
-            // Merge inline system messages into the system prompt
-            // (ornith model requires system message to be at the very beginning)
+            // Convert inline system messages to <system-reminder> wrapped user messages
+            // (mirrors CLIProxyAPI's ClaudeMessageSystemReminderText)
             if let Some(text) = extract_message_text(msg) {
                 if !system_extra.is_empty() {
                     system_extra.push_str("\n\n");
                 }
                 system_extra.push_str(&text);
             }
-            tracing::debug!(idx = i, "[translate] Inline system message merged into system prompt");
             continue;
         }
         let translated = translate_message(msg);
-        tracing::debug!(
-            idx = i, role = %translated.role,
-            content_len = translated.content.as_ref().map(|c| c.len()).unwrap_or(0),
-            has_tool_calls = translated.tool_calls.is_some(),
-            "[translate] Message translated"
-        );
         messages.push(translated);
     }
 
-    // Build final system prompt: persona + top-level system + inline system messages
+    // Build final system prompt: persona + top-level system
     let mut combined_sys = String::new();
     if let Some(persona_text) = persona {
         combined_sys.push_str(persona_text);
@@ -61,40 +92,36 @@ pub fn translate_request(
         if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
         combined_sys.push_str(&sys_p);
     }
-    if !system_extra.is_empty() {
-        if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
-        combined_sys.push_str(&system_extra);
-    }
 
+    // Add system message if we have content
     if !combined_sys.is_empty() {
         messages.insert(0, OpenAIMessage {
             role: "system".to_string(),
             content: Some(combined_sys),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
     }
 
-    // Merge consecutive same-role messages
-    let pre_merge = messages.len();
-    messages = merge_messages(messages);
-    tracing::debug!(before = pre_merge, after = messages.len(), "[translate] Messages merged");
-
-    // ── Step 3: Fix missing tool responses ────────────────────────────────
-    // Some open-source models send tool_calls without corresponding tool_results.
-    // Inject "[No response received]" placeholders to prevent Claude Code from
-    // hanging waiting for a response.
-    let injected = fix_missing_tool_responses(&mut messages);
-    if injected > 0 {
-        tracing::warn!("[translate] Injected {} missing tool response(s)", injected);
+    // Add inline system messages as <system-reminder> wrapped user messages
+    // (CLIProxyAPI emits these AFTER the system message, before other messages)
+    if !system_extra.is_empty() {
+        let reminder = format!("<system-reminder>\n{}\n</system-reminder>", system_extra);
+        messages.push(OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(reminder),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
     }
 
-    // ── Step 4: Convert tools ───────────────────────────────────────────
+    // ── Step 3: Convert tools ───────────────────────────────────────────
     let mut tools: Option<Vec<OpenAITool>> = None;
     let mut tool_choice: Option<Value> = None;
 
     if let Some(anthropic_tools) = &anthropic.tools {
-        tracing::debug!(count = anthropic_tools.len(), "[translate] Converting tool schemas");
         let converted: Vec<OpenAITool> = anthropic_tools
             .iter()
             .map(convert_tool_schema)
@@ -106,7 +133,6 @@ pub fn translate_request(
 
     // Map tool_choice
     if let Some(tc) = &anthropic.tool_choice {
-        tracing::debug!(choice_type = %tc.choice_type, "[translate] Mapping tool_choice");
         tool_choice = Some(match tc.choice_type.as_str() {
             "auto" => Value::String("auto".to_string()),
             "any" => Value::String("required".to_string()),
@@ -120,7 +146,7 @@ pub fn translate_request(
         });
     }
 
-    // ── Step 5: Build the final payload ─────────────────────────────────
+    // ── Step 4: Build the final payload ─────────────────────────────────
     let mut req = OpenAIRequest {
         model: config.upstream.model.clone(),
         messages,
@@ -144,36 +170,29 @@ pub fn translate_request(
     };
 
     // Map Anthropic-specific fields
+
+    // user_id → user (mirrors CLIProxyAPI)
     if let Some(user_id) = &anthropic.user_id {
         if user_id.len() <= 256 {
             let sanitized: String = user_id.chars().filter(|&c| c.is_ascii_graphic() || c == ' ').collect();
             if !sanitized.is_empty() {
-                tracing::debug!(user = %sanitized, "[translate] Mapped user_id → user");
                 req.user = Some(sanitized);
             }
         }
     }
 
-    if let Some(effort) = &anthropic.effort {
-        if ["low", "medium", "high"].contains(&effort.as_str()) {
-            tracing::debug!(effort = %effort, "[translate] Mapped effort → reasoning_effort");
-            req.reasoning_effort = Some(effort.clone());
-        }
-    }
-
-    // Map adaptive thinking config (Claude 4.6+) to reasoning_effort
+    // Thinking: Convert Claude thinking.budget_tokens to OpenAI reasoning_effort
+    // Mirrors CLIProxyAPI's ConvertClaudeRequestToOpenAI thinking handling exactly.
     if let Some(thinking) = &anthropic.thinking {
         match thinking.thinking_type.as_str() {
             "enabled" => {
                 if let Some(budget) = thinking.budget_tokens {
-                    let effort = match budget {
-                        0 => "none".to_string(),
-                        1..=2048 => "low".to_string(),
-                        2049..=8192 => "medium".to_string(),
-                        _ => "high".to_string(),
-                    };
-                    tracing::debug!(budget = budget, effort = %effort, "[translate] Mapped thinking.budget_tokens → reasoning_effort");
-                    req.reasoning_effort = Some(effort);
+                    if let Some(effort) = convert_budget_to_level(budget as i64) {
+                        req.reasoning_effort = Some(effort.to_string());
+                    }
+                } else {
+                    // No budget_tokens specified, default to "auto"
+                    req.reasoning_effort = Some("auto".to_string());
                 }
             }
             "adaptive" | "auto" => {
@@ -181,87 +200,58 @@ pub fn translate_request(
                 if let Some(oc) = &anthropic.output_config {
                     if let Some(effort) = &oc.effort {
                         let effort = effort.to_lowercase();
-                        if ["low", "medium", "high", "none", "auto"].contains(&effort.as_str()) {
-                            tracing::debug!(effort = %effort, "[translate] Mapped output_config.effort → reasoning_effort");
+                        if !effort.is_empty() {
                             req.reasoning_effort = Some(effort);
                         }
                     }
-                } else {
-                    // Default to "high" for adaptive thinking without explicit effort
-                    tracing::debug!("[translate] Adaptive thinking without effort — defaulting to high");
-                    req.reasoning_effort = Some("high".to_string());
+                }
+                // Default to "xhigh" for adaptive thinking without explicit effort
+                // (mirrors CLIProxyAPI's LevelXHigh default)
+                if req.reasoning_effort.is_none() {
+                    req.reasoning_effort = Some("xhigh".to_string());
                 }
             }
             "disabled" => {
-                tracing::debug!("[translate] Thinking disabled — setting reasoning_effort=none");
-                req.reasoning_effort = Some("none".to_string());
+                if let Some(effort) = convert_budget_to_level(0) {
+                    req.reasoning_effort = Some(effort.to_string());
+                }
             }
             _ => {}
         }
     }
 
-    if anthropic.disable_parallel_tool_use == Some(true) {
-        tracing::debug!("[translate] Setting parallel_tool_calls=false");
-        req.parallel_tool_calls = Some(false);
-    }
-
-    if config.model.stream_usage_enabled {
-        tracing::debug!("[translate] Adding stream_options with include_usage");
-        req.stream_options = Some(serde_json::json!({"include_usage": true}));
-    }
-
-    let roles: Vec<String> = req.messages.iter().map(|m| m.role.clone()).collect();
-    tracing::debug!(
-        roles = ?roles,
-        "[translate] Message roles in order"
-    );
-
-    let payload_json = serde_json::to_string(&req).unwrap_or_default();
-    tracing::debug!(
-        payload_bytes = payload_json.len(),
-        msg_count = req.messages.len(),
-        tool_count = req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
-        model = %req.model,
-        "[translate] Final OpenAI payload built"
-    );
-
     req
 }
 
 /// Extract the system prompt from either a string or a list of blocks.
+/// Strips billing header attribution text (mirrors CLIProxyAPI).
 fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
     match system {
         None => String::new(),
-        Some(SystemBlock::String(s)) => s.clone(),
+        Some(SystemBlock::String(s)) => {
+            if is_claude_code_attribution(s) || s.trim().is_empty() {
+                String::new()
+            } else {
+                s.clone()
+            }
+        }
         Some(SystemBlock::Blocks(blocks)) => {
-            // Log block summary for diagnostics
-            let summary: Vec<String> = blocks
-                .iter()
-                .map(|b| format!("{}({}b,cc={})", b.block_type, b.text.len(), b.cache_control.is_some()))
-                .collect();
-            tracing::debug!(blocks = ?summary, "[translate] System prompt blocks");
-
             let text: String = blocks
                 .iter()
-                .filter(|b| b.block_type == "text")
+                .filter(|b| {
+                    b.block_type == "text"
+                        && !b.text.trim().is_empty()
+                        && !is_claude_code_attribution(&b.text)
+                })
                 .map(|b| b.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-
-            // Log full system prompt text for persona refinement (first 10000 chars)
-            let log_text = if text.len() > 10000 { &text[..10000] } else { &text };
-            tracing::debug!(
-                sys_len = text.len(),
-                sys_preview = %log_text,
-                "[translate] System prompt full text"
-            );
-
             text
         }
     }
 }
 
-/// Extract plain text content from an Anthropic message (handles both string and block content).
+/// Extract plain text content from an Anthropic message.
 fn extract_message_text(msg: &AnthropicMessage) -> Option<String> {
     match &msg.content {
         ContentBlock::String(s) => {
@@ -290,6 +280,7 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
                 content: if text.is_empty() { None } else { Some(text.clone()) },
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             }
         }
         ContentBlock::Blocks(blocks) => {
@@ -310,6 +301,7 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
                     content: if text.is_empty() { None } else { Some(text) },
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning_content: None,
                 }
             }
         }
@@ -317,9 +309,12 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
 }
 
 /// Translate assistant message blocks (text + image + tool_use → content + tool_calls).
+/// Mirrors CLIProxyAPI's handling: thinking blocks with valid signatures → reasoning_content,
+/// tool_use → tool_calls, text/image → content array.
 fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     let mut text_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
 
     for block in blocks {
         match block {
@@ -350,14 +345,28 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     },
                 });
             }
-            ContentBlockItem::Thinking { .. } => {}
+            ContentBlockItem::Thinking { thinking, signature } => {
+                // Only map thinking to reasoning_content for assistant messages
+                // with valid signatures (mirrors CLIProxyAPI's shouldMapClaudeThinkingToGPTReasoning)
+                if let Some(sig) = signature {
+                    if !sig.trim().is_empty() && !thinking.trim().is_empty() {
+                        reasoning_parts.push(thinking.clone());
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     let has_tool_calls = !tool_calls.is_empty();
+    let has_reasoning = !reasoning_parts.is_empty();
+    let reasoning_content = if has_reasoning {
+        Some(reasoning_parts.join("\n\n"))
+    } else {
+        None
+    };
+
     let content = if text_parts.is_empty() {
-        // BytePlus requires content field — send empty string if we have tool_calls
         if has_tool_calls { Some(String::new()) } else { None }
     } else {
         Some(text_parts.join(""))
@@ -368,13 +377,13 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         content,
         tool_calls: if has_tool_calls { Some(tool_calls) } else { None },
         tool_call_id: None,
+        reasoning_content,
     }
 }
 
 /// Translate user message blocks (text + image + document + tool_result → user + tool messages).
 fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     let mut text_parts: Vec<String> = Vec::new();
-    let mut _has_media = false;
 
     for block in blocks {
         match block {
@@ -384,8 +393,6 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                 }
             }
             ContentBlockItem::Image { source } => {
-                _has_media = true;
-                // Convert Anthropic image to OpenAI image_url format
                 let image_url = if source.source_type == "base64" {
                     let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
@@ -398,8 +405,6 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                 }
             }
             ContentBlockItem::Document { source } => {
-                _has_media = true;
-                // Convert Anthropic document to inline text representation
                 let doc_url = if source.source_type == "base64" {
                     let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
@@ -418,6 +423,7 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     content: Some(result_text),
                     tool_calls: None,
                     tool_call_id: Some(tool_use_id.clone()),
+                    reasoning_content: None,
                 };
             }
             _ => {}
@@ -435,10 +441,12 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         content,
         tool_calls: None,
         tool_call_id: None,
+        reasoning_content: None,
     }
 }
 
 /// Extract text from a tool result content block.
+/// Mirrors CLIProxyAPI's convertClaudeToolResultContent — joins text parts with "\n\n".
 fn extract_tool_result_text(content: &ContentBlock) -> String {
     match content {
         ContentBlock::String(s) => s.clone(),
@@ -450,113 +458,26 @@ fn extract_tool_result_text(content: &ContentBlock) -> String {
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n\n")
         }
     }
 }
 
 /// Convert an Anthropic tool definition to OpenAI format.
-/// Inline tool schema — no $ref/$defs resolution (vLLM pattern).
+/// Mirrors CLIProxyAPI's normalizeObjectSchemaProperties for input_schema.
 fn convert_tool_schema(tool: &AnthropicTool) -> OpenAITool {
+    let parameters = tool.input_schema.as_ref().map(|schema| {
+        normalize_schema_properties(schema)
+    });
+
     OpenAITool {
         tool_type: "function".to_string(),
         function: OpenAIFunctionDef {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            parameters: tool.input_schema.clone(),
+            parameters,
         },
     }
-}
-
-/// Merge consecutive messages with the same role.
-fn merge_messages(messages: Vec<OpenAIMessage>) -> Vec<OpenAIMessage> {
-    if messages.is_empty() {
-        return messages;
-    }
-
-    let mut merged: Vec<OpenAIMessage> = Vec::new();
-    for msg in messages {
-        if let Some(last) = merged.last_mut() {
-            if last.role == msg.role && msg.role != "tool" {
-                if let Some(new_content) = &msg.content {
-                    match &mut last.content {
-                        Some(existing) => {
-                            existing.push_str("\n\n");
-                            existing.push_str(new_content);
-                        }
-                        None => {
-                            last.content = Some(new_content.clone());
-                        }
-                    }
-                }
-                if let Some(new_calls) = msg.tool_calls {
-                    match &mut last.tool_calls {
-                        Some(existing) => existing.extend(new_calls),
-                        None => last.tool_calls = Some(new_calls),
-                    }
-                }
-                continue;
-            }
-        }
-        merged.push(msg);
-    }
-    merged
-}
-
-/// Scan for assistant messages with tool_calls that have no corresponding
-/// tool response in the following messages. Inject "[No response received]"
-/// placeholders to prevent Claude Code from hanging.
-///
-/// Returns the number of missing responses injected.
-fn fix_missing_tool_responses(messages: &mut Vec<OpenAIMessage>) -> usize {
-    let mut injected = 0;
-    let mut i = 0;
-    while i < messages.len() {
-        if messages[i].role == "assistant" {
-            if let Some(tool_calls) = messages[i].tool_calls.as_ref() {
-                if tool_calls.is_empty() {
-                    i += 1;
-                    continue;
-                }
-
-                // Collect tool_call IDs from this assistant message
-                let call_ids: Vec<&str> = tool_calls.iter().filter_map(|tc| Some(tc.id.as_str())).collect();
-
-                // Collect tool response IDs that immediately follow
-                let mut responded_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                let mut insert_pos = i + 1;
-                for j in i + 1..messages.len() {
-                    if messages[j].role == "tool" {
-                        if let Some(ref id) = messages[j].tool_call_id {
-                            responded_ids.insert(id.as_str());
-                        }
-                        insert_pos = j + 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                // Find missing IDs and inject placeholders
-                let missing: Vec<String> = call_ids.into_iter().filter(|id| !responded_ids.contains(id)).map(|s| s.to_string()).collect();
-                if !missing.is_empty() {
-                    let pos = insert_pos.min(messages.len());
-                    for (offset, id) in missing.iter().enumerate() {
-                        messages.insert(pos + offset, OpenAIMessage {
-                            role: "tool".to_string(),
-                            content: Some("[No response received]".to_string()),
-                            tool_calls: None,
-                            tool_call_id: Some(id.clone()),
-                        });
-                    }
-                    injected += missing.len();
-                    i = insert_pos + missing.len();
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    injected
 }
 
 #[cfg(test)]
@@ -564,43 +485,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_merge_messages_same_role() {
-        let msgs = vec![
-            OpenAIMessage {
-                role: "user".to_string(),
-                content: Some("hello".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-            },
-            OpenAIMessage {
-                role: "user".to_string(),
-                content: Some("world".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-            },
-        ];
-        let merged = merge_messages(msgs);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].content.as_deref(), Some("hello\n\nworld"));
+    fn test_convert_budget_to_level() {
+        assert_eq!(convert_budget_to_level(-1), Some("auto"));
+        assert_eq!(convert_budget_to_level(0), Some("none"));
+        assert_eq!(convert_budget_to_level(1), Some("minimal"));
+        assert_eq!(convert_budget_to_level(512), Some("minimal"));
+        assert_eq!(convert_budget_to_level(513), Some("low"));
+        assert_eq!(convert_budget_to_level(1024), Some("low"));
+        assert_eq!(convert_budget_to_level(1025), Some("medium"));
+        assert_eq!(convert_budget_to_level(8192), Some("medium"));
+        assert_eq!(convert_budget_to_level(8193), Some("high"));
+        assert_eq!(convert_budget_to_level(24576), Some("high"));
+        assert_eq!(convert_budget_to_level(24577), Some("xhigh"));
+        assert_eq!(convert_budget_to_level(100000), Some("xhigh"));
+        assert_eq!(convert_budget_to_level(-2), None);
     }
 
     #[test]
-    fn test_merge_messages_different_role() {
-        let msgs = vec![
-            OpenAIMessage {
-                role: "user".to_string(),
-                content: Some("hello".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-            },
-            OpenAIMessage {
-                role: "assistant".to_string(),
-                content: Some("hi".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-            },
-        ];
-        let merged = merge_messages(msgs);
-        assert_eq!(merged.len(), 2);
+    fn test_is_claude_code_attribution() {
+        assert!(is_claude_code_attribution("x-anthropic-billing-header: test"));
+        assert!(!is_claude_code_attribution("normal text"));
+        assert!(!is_claude_code_attribution(""));
+    }
+
+    #[test]
+    fn test_normalize_schema_properties() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}}
+        });
+        let result = normalize_schema_properties(&schema);
+        assert!(result.get("properties").is_some());
+
+        // Should add empty properties for type: object without properties
+        let schema2 = serde_json::json!({"type": "object"});
+        let result2 = normalize_schema_properties(&schema2);
+        assert_eq!(result2.get("properties").and_then(|p| p.as_object()).map(|o| o.len()), Some(0));
+
+        // Should not modify non-object types
+        let schema3 = serde_json::json!({"type": "string"});
+        let result3 = normalize_schema_properties(&schema3);
+        assert!(result3.get("properties").is_none());
     }
 }

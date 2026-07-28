@@ -24,15 +24,6 @@ enabled = false
 max_requests = 100
 window_seconds = 1.0
 
-[thinking]
-enabled = false
-start_tag = " thinking"
-end_tag = " response"
-
-[xml_strip]
-enabled = true
-tags = ["parameter", "parameters", "tool_call", "tool_calls", "invoke", "function", "result", "error", "tool_use", "thinking", "thought"]
-
 [persona]
 load = false
 file = "persona.md"

@@ -41,6 +41,9 @@ pub struct OpenAIMessage {
     pub tool_calls: Option<Vec<OpenAIToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Reasoning content (mapped from thinking blocks)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// A tool call in OpenAI format.
@@ -94,6 +97,7 @@ pub struct OpenAIChoice {
 pub struct OpenAIDelta {
     pub content: Option<String>,
     pub reasoning_content: Option<String>,
+    #[allow(dead_code)]
     pub reasoning: Option<String>,
     pub tool_calls: Option<Vec<OpenAIToolCallDelta>>,
 }

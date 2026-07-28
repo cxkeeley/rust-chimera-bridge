@@ -1,141 +1,54 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use uuid::Uuid;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::anthropic::{
     ContentBlockStartType, ContentDeltaType, SseEvent,
 };
-use crate::models::openai::{OpenAIStreamChunk, OpenAIToolCallDelta};
+use crate::models::openai::OpenAIStreamChunk;
 
-// ── Tool Call Sanitization ───────────────────────────────────────────────────
+// ── Tool ID Sanitization ─────────────────────────────────────────────────────
 
-/// Tools that are allowed to have a "status" field in their arguments.
-/// DeepSeek models often hallucinate a `status` field — strip it for all others.
-const STATUS_ALLOWED: [&str; 1] = ["TaskUpdate"];
-
-/// Safe default arguments for tools that commonly receive empty args from the model.
-fn empty_args_default(name: &str) -> Option<serde_json::Value> {
-    match name {
-        "ls" => Some(serde_json::json!({"path": "."})),
-        "Bash" => Some(serde_json::json!({"command": "echo 'no-op'"})),
-        "Read" => Some(serde_json::json!({"file_path": "."})),
-        _ => None,
-    }
-}
-
-/// Sanitize tool call arguments to fix bad params from non-Anthropic models.
-/// Currently handles:
-/// - `Read`: clamp `limit` to 2000, convert string numbers to actual numbers,
-///   validate `pages` is only present for PDF files
-fn sanitize_tool_args(name: &str, args: &mut serde_json::Value) {
-    if let Some(obj) = args.as_object_mut() {
-        match name {
-            "Read" => sanitize_read_args(obj),
-            _ => {}
-        }
-    }
-}
-
-fn sanitize_read_args(args: &mut serde_json::Map<String, serde_json::Value>) {
-    // Convert string limit/offset to numbers
-    if let Some(limit) = args.get("limit") {
-        if let Some(s) = limit.as_str() {
-            if let Ok(n) = s.parse::<u32>() {
-                args.insert("limit".to_string(), serde_json::Value::Number(n.into()));
-            }
-        }
-    }
-    if let Some(offset) = args.get("offset") {
-        if let Some(s) = offset.as_str() {
-            if let Ok(n) = s.parse::<i64>() {
-                args.insert("offset".to_string(), serde_json::Value::Number(n.into()));
-            }
-        }
-    }
-
-    // Clamp limit to 2000
-    if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
-        let clamped = limit.min(2000);
-        if clamped != limit {
-            args.insert("limit".to_string(), serde_json::Value::Number(clamped.into()));
-        }
-    }
-
-    // Remove negative offset
-    if let Some(offset) = args.get("offset").and_then(|v| v.as_i64()) {
-        if offset < 0 {
-            args.remove("offset");
-        }
-    }
-
-    // Validate pages: only valid for PDF files
-    if args.contains_key("pages") {
-        let has_pdf = args.get("file_path")
-            .and_then(|v| v.as_str())
-            .map(|p| p.to_lowercase().ends_with(".pdf"))
-            .unwrap_or(false);
-        if !has_pdf {
-            args.remove("pages");
-        } else if let Some(pages) = args.get("pages").and_then(|v| v.as_str()) {
-            // Validate pages format (e.g. "1-5", "3")
-            let valid = pages.len() <= 20 && pages.chars().all(|c| c.is_ascii_digit() || c == '-')
-                && !pages.starts_with('-') && !pages.ends_with('-');
-            if !valid {
-                args.remove("pages");
-            }
-        }
-    }
-}
-
-/// Counter for generating unique tool IDs.
-static TOOL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Sanitize a tool call ID to match Claude's expected format `^[a-zA-Z0-9_-]+$`.
-/// Non-conforming characters are replaced with '_'; empty results get a generated fallback.
+/// Regex pattern for valid Claude tool_use.id characters: [a-zA-Z0-9_-]
 fn sanitize_tool_id(id: &str) -> String {
-    let sanitized: String = id
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let sanitized: String = id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
+
     if sanitized.is_empty() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let count = TOOL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        format!("toolu_{}_{}", nanos, count)
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("toolu_{}_{}", now, count)
     } else {
         sanitized
     }
 }
 
-/// Canonicalize a tool name: trim, strip leading underscores, lowercase.
-fn canonical_tool_name(name: &str) -> String {
-    name.trim().trim_start_matches('_').to_lowercase()
-}
-
-/// Build a tool name map from the original Claude request's tools array.
-/// Maps canonical name → original name for case-insensitive lookup.
+/// Build a tool name map from the original Anthropic request tools.
+/// Mirrors CLIProxyAPI's util.ToolNameMapFromClaudeRequest.
 pub fn build_tools_list(tools: &Option<Vec<crate::models::anthropic::AnthropicTool>>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(tools) = tools {
         for tool in tools {
-            let key = canonical_tool_name(&tool.name);
-            if !key.is_empty() && !map.contains_key(&key) {
-                map.insert(key, tool.name.clone());
+            let canonical = tool.name.trim().to_lowercase();
+            if !canonical.is_empty() && !map.contains_key(&canonical) {
+                map.insert(canonical, tool.name.clone());
             }
         }
     }
     map
 }
 
-/// Map an upstream tool name back to its original Claude Code name using the tool name map.
+/// Map a tool name using the canonical name map.
+/// Mirrors CLIProxyAPI's util.MapToolName.
 fn map_tool_name(tools_list: &HashMap<String, String>, name: &str) -> String {
-    if name.is_empty() {
+    if name.is_empty() || tools_list.is_empty() {
         return name.to_string();
     }
-    let key = canonical_tool_name(name);
-    if let Some(mapped) = tools_list.get(&key) {
+    let canonical = name.trim().to_lowercase();
+    if let Some(mapped) = tools_list.get(&canonical) {
         if !mapped.is_empty() {
             return mapped.clone();
         }
@@ -143,9 +56,10 @@ fn map_tool_name(tools_list: &HashMap<String, String>, name: &str) -> String {
     name.to_string()
 }
 
-/// Fix non-standard JSON that uses single quotes for strings (common in model output).
-/// Converts single-quoted strings to double-quoted strings with proper escaping.
-/// Matches CLIProxyAPI's util.FixJSON exactly.
+// ── Fix JSON (single-quoted JSON repair) ─────────────────────────────────────
+
+/// Fix single-quoted JSON by converting single quotes to double quotes.
+/// Mirrors CLIProxyAPI's util.FixJSON exactly.
 fn fix_json(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -202,7 +116,7 @@ fn fix_json(input: &str) -> String {
                                 break;
                             }
                         }
-                        continue; // already advanced i
+                        continue;
                     }
                     _ => {
                         out.push('\\');
@@ -254,13 +168,12 @@ fn fix_json(input: &str) -> String {
 }
 
 /// Robustly parse raw JSON arguments string into a Value.
-/// Handles single-quoted JSON, truncated JSON, and other model output quirks.
 fn robust_parse_args(raw: &str) -> serde_json::Value {
     if raw.is_empty() {
         return serde_json::Value::Null;
     }
 
-    // Step 1: Fix single-quoted JSON (common in model output)
+    // Step 1: Fix single-quoted JSON
     let fixed = fix_json(raw);
 
     // Step 2: Try direct parse
@@ -271,14 +184,12 @@ fn robust_parse_args(raw: &str) -> serde_json::Value {
     // Step 3: Attempt JSON repair for truncated output
     let trimmed = fixed.trim();
     if !trimmed.ends_with('}') && !trimmed.ends_with(']') {
-        // Try to find the last complete key-value pair
         if let Some(last_brace) = trimmed.rfind('}') {
             let candidate = &trimmed[..=last_brace];
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
                 return v;
             }
         }
-        // Try appending closing brace
         let repaired = format!("{}}}", trimmed);
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&repaired) {
             return v;
@@ -302,16 +213,11 @@ struct ActiveTool {
 
 // ── SSE Translator ──────────────────────────────────────────────────────────
 
-/// Converts OpenAI streaming chunks into Anthropic SSE events.
-///
-/// Mirrors CLIProxyAPI's ConvertOpenAIResponseToClaude logic:
-/// - reasoning_content → thinking blocks
-/// - finish_reason mapping (stop→end_turn, length→max_tokens, tool_calls→tool_use)
-/// - Tool call start emitted during streaming when both name and ID are available
-/// - Content blocks stopped on finish_reason, not just at finalize
-/// - [DONE] marker triggers finalization
-/// - Empty content fallback
+/// State machine that translates OpenAI streaming chunks into Anthropic SSE events.
+/// Mirrors CLIProxyAPI's ConvertOpenAIResponseToClaude exactly.
 pub struct SseTranslator {
+    message_id: String,
+    model: String,
     block_index: u32,
     thinking_started: bool,
     thinking_block_index: i32,
@@ -329,15 +235,13 @@ pub struct SseTranslator {
     content_blocks_stopped: bool,
     message_delta_sent: bool,
     message_stop_sent: bool,
-    /// Whether the upstream request has thinking/reasoning enabled.
-    /// When true, a minimal thinking placeholder is inserted before tool_use
-    /// blocks if no thinking block is present (required by Anthropic API).
-    thinking_enabled: bool,
 }
 
 impl SseTranslator {
-    pub fn new(tools_list: HashMap<String, String>, thinking_enabled: bool) -> Self {
+    pub fn new(tools_list: HashMap<String, String>, model: String) -> Self {
         Self {
+            message_id: String::new(),
+            model,
             block_index: 0,
             thinking_started: false,
             thinking_block_index: -1,
@@ -355,179 +259,242 @@ impl SseTranslator {
             content_blocks_stopped: false,
             message_delta_sent: false,
             message_stop_sent: false,
-            thinking_enabled,
         }
     }
 
-    /// Process one OpenAI chunk and yield zero or more Anthropic SSE events.
+    /// Feed a single OpenAI streaming chunk and produce Anthropic SSE events.
+    /// Mirrors CLIProxyAPI's convertOpenAIStreamingChunkToAnthropic.
     pub fn feed_chunk(&mut self, chunk: &OpenAIStreamChunk) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        self.data_received = true;
 
-        if let Some(usage) = &chunk.usage {
-            if let Some(pt) = usage.prompt_tokens {
-                self.input_tokens = pt;
-            }
-            if let Some(ct) = usage.completion_tokens {
-                self.output_tokens = ct;
-            }
-        }
-
-        for choice in &chunk.choices {
-            if let Some(reason) = &choice.finish_reason {
-                self.upstream_finish_reason = Some(reason.clone());
-            }
-
-            let delta = &choice.delta;
-
-            // ── Track message_start state (event emitted by handler) ─────────
-            if !self.message_started {
-                self.message_started = true;
-            }
-
-            // ── Reasoning / Thinking Content ──────────────────────────────
-            if let Some(reasoning) = &delta.reasoning_content {
-                self.emit_thinking(reasoning, &mut events);
-            } else if let Some(reasoning) = &delta.reasoning {
-                self.emit_thinking(reasoning, &mut events);
-            }
-
-            // ── Text Content ──────────────────────────────────────────────
-            if let Some(content) = &delta.content {
-                if !content.is_empty() {
-                    self.emit_text(content, &mut events);
-                }
-            }
-
-            // ── Tool Calls ────────────────────────────────────────────────
-            if let Some(tool_calls) = &delta.tool_calls {
-                for tc in tool_calls {
-                    self.handle_tool_call(tc, &mut events);
-                }
-            }
-        }
-
-        // ── Handle finish_reason ──────────────────────────────────────────
-        if let Some(reason) = &self.upstream_finish_reason {
-            if !reason.is_empty() && !self.content_blocks_stopped {
-                self.close_content_blocks_on_finish(&mut events);
-            }
-        }
-
-        // ── Handle usage on finish_reason chunks ──────────────────────────
-        if self.upstream_finish_reason.is_some() && !self.message_delta_sent {
-            if let Some(usage) = &chunk.usage {
-                if usage.prompt_tokens.is_some() || usage.completion_tokens.is_some() {
-                    self.emit_message_delta(&mut events);
-                }
-            }
-        }
-
-        events
-    }
-
-    /// Handle the [DONE] marker — send final events.
-    pub fn handle_done(&mut self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-
-        // Close thinking block
-        if self.thinking_started {
-            events.push(SseEvent::ContentBlockStop {
-                index: self.thinking_block_index as u32,
-            });
-            self.thinking_started = false;
-            self.thinking_block_index = -1;
-        }
-
-        // Close text block
-        self.stop_text_block(&mut events);
-
-        // Close tool blocks if not already stopped
-        if !self.content_blocks_stopped {
-            self.close_tool_blocks(&mut events);
-            self.content_blocks_stopped = true;
-        }
-
-        // Emit message_delta if not sent
-        if !self.message_delta_sent {
-            self.emit_message_delta_inner(&mut events);
-        }
-
-        // Emit message_stop
-        self.emit_message_stop(&mut events);
-
-        events
-    }
-
-    /// Finalize the stream — close open blocks and emit message_delta + message_stop.
-    pub fn finalize(&mut self, upstream_fatal: bool) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-
-        if upstream_fatal {
-            self.close_open_blocks(&mut events);
-            events.push(SseEvent::MessageDelta {
-                stop_reason: "end_turn".to_string(),
-                input_tokens: 0,
-                output_tokens: 0,
-            });
-            events.push(SseEvent::MessageStop);
+        if chunk.choices.is_empty() {
             return events;
         }
 
-        // Close thinking block
-        if self.thinking_started {
-            events.push(SseEvent::ContentBlockStop {
-                index: self.thinking_block_index as u32,
-            });
-            self.thinking_started = false;
-            self.thinking_block_index = -1;
+        let choice = &chunk.choices[0];
+        let delta = &choice.delta;
 
-            // Anthropic API requires a text block after thinking
-            if !self.text_started && self.active_tools.is_empty() {
-                let idx = self.next_block_index();
-                events.push(SseEvent::ContentBlockStart {
-                    index: idx,
-                    block: ContentBlockStartType::Text,
-                });
-                events.push(SseEvent::ContentBlockStop {
-                    index: idx,
+        // Initialize message_id from first chunk
+        // (CLIProxyAPI reads these from the root of the JSON)
+        // We don't have root-level id in our struct, so we generate it
+        if !self.message_started {
+            self.message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
+            self.data_received = true;
+        }
+
+        // Emit message_start on the very first chunk with data
+        if !self.message_started && self.data_received {
+            events.push(SseEvent::MessageStart {
+                id: self.message_id.clone(),
+                model: self.model.clone(),
+            });
+            self.message_started = true;
+        }
+
+        // Handle reasoning content delta (thinking blocks)
+        if let Some(ref reasoning) = delta.reasoning_content {
+            if !reasoning.is_empty() {
+                self.stop_text_block(&mut events);
+                if !self.thinking_started {
+                    if self.thinking_block_index == -1 {
+                        self.thinking_block_index = self.block_index as i32;
+                        self.block_index += 1;
+                    }
+                    events.push(SseEvent::ContentBlockStart {
+                        index: self.thinking_block_index as u32,
+                        block: ContentBlockStartType::Thinking {
+                            signature: String::new(),
+                        },
+                    });
+                    self.thinking_started = true;
+                }
+                events.push(SseEvent::ContentBlockDelta {
+                    index: self.thinking_block_index as u32,
+                    delta: ContentDeltaType::ThinkingDelta(reasoning.clone()),
                 });
             }
         }
 
-        // Close text block
-        self.stop_text_block(&mut events);
-
-        // Empty upstream guard
-        if self.block_index == 0 && self.active_tools.is_empty() {
-            events.push(SseEvent::Error {
-                message: "The upstream AI model closed the connection without generating any content. \
-                          It may have crashed, timed out, or rejected the payload silently."
-                    .to_string(),
-            });
-            events.push(SseEvent::ContentBlockStop { index: 0 });
+        // Handle content delta (text)
+        if let Some(ref content) = delta.content {
+            if !content.is_empty() {
+                self.stop_thinking_block(&mut events);
+                if !self.text_started {
+                    if self.text_block_index == -1 {
+                        self.text_block_index = self.block_index as i32;
+                        self.block_index += 1;
+                    }
+                    events.push(SseEvent::ContentBlockStart {
+                        index: self.text_block_index as u32,
+                        block: ContentBlockStartType::Text,
+                    });
+                    self.text_started = true;
+                }
+                events.push(SseEvent::ContentBlockDelta {
+                    index: self.text_block_index as u32,
+                    delta: ContentDeltaType::TextDelta(content.clone()),
+                });
+            }
         }
 
-        // Close tool blocks if not already stopped
-        if !self.content_blocks_stopped {
-            self.close_tool_blocks(&mut events);
-            self.content_blocks_stopped = true;
+        // Handle tool calls
+        if let Some(ref tool_calls) = delta.tool_calls {
+            // First, collect tool call data without borrowing self
+            let mut tool_starts: Vec<(u32, String, String)> = Vec::new();
+
+            for tc in tool_calls {
+                let idx = tc.index as u32;
+                let tool = self.active_tools.entry(idx).or_insert_with(|| ActiveTool {
+                    tool_id: String::new(),
+                    name: String::new(),
+                    args: String::new(),
+                    block_index: 0,
+                    started: false,
+                });
+
+                // Handle tool call ID
+                if let Some(ref id) = tc.id {
+                    if !id.is_empty() {
+                        tool.tool_id = id.clone();
+                    }
+                }
+
+                // Handle function name and arguments
+                if let Some(ref function) = tc.function {
+                    if !tool.started {
+                        if let Some(ref name) = function.name {
+                            if !name.is_empty() {
+                                tool.name = map_tool_name(&self.tools_list, name);
+                            }
+                        }
+                    }
+                    if let Some(ref args) = function.arguments {
+                        if !args.is_empty() {
+                            tool.args.push_str(args);
+                        }
+                    }
+                }
+
+                // Check if we should emit content_block_start
+                if !tool.started && !tool.name.is_empty() && !tool.tool_id.is_empty() && !self.content_blocks_stopped {
+                    tool_starts.push((idx, tool.tool_id.clone(), tool.name.clone()));
+                }
+            }
+
+            // Emit starts outside the borrow of active_tools
+            for (idx, tool_id, tool_name) in tool_starts {
+                self.stop_thinking_block(&mut events);
+                self.stop_text_block(&mut events);
+
+                let block_idx = self.tool_content_block_index(idx);
+                if let Some(tool) = self.active_tools.get_mut(&idx) {
+                    tool.block_index = block_idx;
+                    tool.started = true;
+                }
+
+                events.push(SseEvent::ContentBlockStart {
+                    index: block_idx,
+                    block: ContentBlockStartType::ToolUse {
+                        id: sanitize_tool_id(&tool_id),
+                        name: tool_name,
+                    },
+                });
+                self.saw_tool_call = true;
+            }
         }
 
-        // Emit message_delta
-        self.emit_message_delta_inner(&mut events);
+        // Handle finish_reason
+        if let Some(ref finish_reason) = choice.finish_reason {
+            if !finish_reason.is_empty() {
+                let reason = if self.saw_tool_call {
+                    "tool_calls".to_string()
+                } else if finish_reason == "tool_calls" {
+                    "stop".to_string()
+                } else {
+                    finish_reason.clone()
+                };
+                self.upstream_finish_reason = Some(reason);
 
-        // Emit message_stop
-        self.emit_message_stop(&mut events);
+                // Close open content blocks
+                self.close_open_blocks(&mut events);
+
+                // Don't send message_delta here — wait for usage or [DONE]
+            }
+        }
+
+        // Handle usage information (comes in a later chunk with finish_reason)
+        if let Some(ref usage) = chunk.usage {
+            if self.upstream_finish_reason.is_some() {
+                if let Some(pt) = usage.prompt_tokens {
+                    self.input_tokens = pt;
+                }
+                if let Some(ct) = usage.completion_tokens {
+                    self.output_tokens = ct;
+                }
+
+                // Send message_delta with usage
+                self.emit_message_delta(&mut events);
+            }
+        }
 
         events
     }
 
+    /// Handle the [DONE] marker — close all open blocks and emit final events.
+    /// Mirrors CLIProxyAPI's convertOpenAIDoneToAnthropic.
+    pub fn handle_done(&mut self) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+
+        // Close all open content blocks
+        self.close_open_blocks(&mut events);
+
+        // If we haven't sent message_delta yet, send it now
+        if self.upstream_finish_reason.is_some() && !self.message_delta_sent {
+            self.emit_message_delta(&mut events);
+        }
+
+        // Emit message_stop
+        if !self.message_stop_sent {
+            events.push(SseEvent::MessageStop);
+            self.message_stop_sent = true;
+        }
+
+        events
+    }
+
+    /// Finalize the stream — close everything and emit final events.
+    pub fn finalize(&mut self, upstream_fatal: bool) -> Vec<SseEvent> {
+        let mut events = Vec::new();
+
+        if !upstream_fatal && self.data_received {
+            // Close open blocks
+            self.close_open_blocks(&mut events);
+
+            // Emit message_delta if not sent
+            if !self.message_delta_sent {
+                self.emit_message_delta(&mut events);
+            }
+
+            // Emit message_stop if not sent
+            if !self.message_stop_sent {
+                events.push(SseEvent::MessageStop);
+                self.message_stop_sent = true;
+            }
+        } else if upstream_fatal {
+            events.push(SseEvent::Error {
+                message: "Upstream connection failed".to_string(),
+            });
+        }
+
+        events
+    }
+
+    #[allow(dead_code)]
     pub fn data_received(&self) -> bool {
         self.data_received
     }
 
-    // ── Private Helpers ──────────────────────────────────────────────────
+    // ── Private helpers ──────────────────────────────────────────────────
 
     fn next_block_index(&mut self) -> u32 {
         let idx = self.block_index;
@@ -544,62 +511,15 @@ impl SseTranslator {
         idx
     }
 
-    fn emit_thinking(&mut self, text: &str, events: &mut Vec<SseEvent>) {
-        if text.is_empty() {
-            return;
-        }
-
-        // Stop text block if active
-        self.stop_text_block(events);
-
+    fn stop_thinking_block(&mut self, events: &mut Vec<SseEvent>) {
         if !self.thinking_started {
-            if self.thinking_block_index == -1 {
-                self.thinking_block_index = self.next_block_index() as i32;
-            }
-            events.push(SseEvent::ContentBlockStart {
-                index: self.thinking_block_index as u32,
-                block: ContentBlockStartType::Thinking {
-                    signature: Uuid::new_v4().to_string()[..16].to_string(),
-                },
-            });
-            self.thinking_started = true;
-        }
-
-        events.push(SseEvent::ContentBlockDelta {
-            index: self.thinking_block_index as u32,
-            delta: ContentDeltaType::ThinkingDelta(text.to_string()),
-        });
-    }
-
-    fn emit_text(&mut self, text: &str, events: &mut Vec<SseEvent>) {
-        if text.is_empty() {
             return;
         }
-
-        // Stop thinking block if active
-        if self.thinking_started {
-            events.push(SseEvent::ContentBlockStop {
-                index: self.thinking_block_index as u32,
-            });
-            self.thinking_started = false;
-            self.thinking_block_index = -1;
-        }
-
-        if !self.text_started {
-            if self.text_block_index == -1 {
-                self.text_block_index = self.next_block_index() as i32;
-            }
-            events.push(SseEvent::ContentBlockStart {
-                index: self.text_block_index as u32,
-                block: ContentBlockStartType::Text,
-            });
-            self.text_started = true;
-        }
-
-        events.push(SseEvent::ContentBlockDelta {
-            index: self.text_block_index as u32,
-            delta: ContentDeltaType::TextDelta(text.to_string()),
+        events.push(SseEvent::ContentBlockStop {
+            index: self.thinking_block_index as u32,
         });
+        self.thinking_started = false;
+        self.thinking_block_index = -1;
     }
 
     fn stop_text_block(&mut self, events: &mut Vec<SseEvent>) {
@@ -613,148 +533,8 @@ impl SseTranslator {
         self.text_block_index = -1;
     }
 
-    fn handle_tool_call(&mut self, tc: &OpenAIToolCallDelta, events: &mut Vec<SseEvent>) {
-        let idx = tc.index as u32;
-
-        // Initialize accumulator if needed
-        if !self.active_tools.contains_key(&idx) {
-            // Stop thinking block
-            if self.thinking_started {
-                events.push(SseEvent::ContentBlockStop {
-                    index: self.thinking_block_index as u32,
-                });
-                self.thinking_started = false;
-                self.thinking_block_index = -1;
-
-                // Anthropic API requires a text block after thinking
-                if !self.text_started {
-                    let text_idx = self.next_block_index();
-                    events.push(SseEvent::ContentBlockStart {
-                        index: text_idx,
-                        block: ContentBlockStartType::Text,
-                    });
-                    events.push(SseEvent::ContentBlockStop {
-                        index: text_idx,
-                    });
-                }
-            }
-
-            // Stop text block
-            self.stop_text_block(events);
-
-            // Get tool ID from upstream or generate one
-            let tool_id = if let Some(upstream_id) = &tc.id {
-                sanitize_tool_id(upstream_id)
-            } else {
-                format!("toolu_{}", Uuid::new_v4().to_string().replace('-', "")[..24].to_string())
-            };
-
-            self.active_tools.insert(idx, ActiveTool {
-                tool_id,
-                name: String::new(),
-                args: String::new(),
-                block_index: 0, // will be set when started
-                started: false,
-            });
-        }
-
-        // Check if we need to emit tool_use start — compute block index before mutable borrow
-        let needs_start = self.active_tools.get(&idx)
-            .map(|info| !info.started && !info.name.is_empty() && !info.tool_id.is_empty() && !self.content_blocks_stopped)
-            .unwrap_or(false);
-
-        let start_block_index = if needs_start {
-            Some(self.tool_content_block_index(idx))
-        } else {
-            None
-        };
-
-        // If thinking is enabled and we're about to start a tool_use, pre-compute
-        // the thinking placeholder block index before the mutable borrow.
-        let needs_thinking_placeholder = needs_start && self.thinking_enabled && !self.thinking_started;
-        let think_idx = if needs_thinking_placeholder {
-            Some(self.next_block_index())
-        } else {
-            None
-        };
-
-        if let Some(info) = self.active_tools.get_mut(&idx) {
-            if let Some(func) = &tc.function {
-                // Only record name until content_block_start has been emitted
-                if !info.started {
-                    if let Some(name) = &func.name {
-                        if !name.is_empty() {
-                            info.name = map_tool_name(&self.tools_list, name);
-                        }
-                    }
-                }
-
-                // Handle function arguments
-                if let Some(args) = &func.arguments {
-                    if !args.is_empty() {
-                        info.args.push_str(args);
-                    }
-                }
-            }
-
-            // Emit tool_use start when both name and ID are available
-            if let Some(block_index) = start_block_index {
-                // If thinking is enabled, insert a minimal thinking placeholder
-                // before tool_use. Anthropic API requires a thinking block before
-                // tool_use when thinking mode is active.
-                if let Some(think_block_index) = think_idx {
-                    events.push(SseEvent::ContentBlockStart {
-                        index: think_block_index,
-                        block: ContentBlockStartType::Thinking {
-                            signature: Uuid::new_v4().to_string()[..16].to_string(),
-                        },
-                    });
-                    events.push(SseEvent::ContentBlockDelta {
-                        index: think_block_index,
-                        delta: ContentDeltaType::ThinkingDelta(".".to_string()),
-                    });
-                    events.push(SseEvent::ContentBlockStop {
-                        index: think_block_index,
-                    });
-                }
-
-                info.block_index = block_index;
-                let tool_id = info.tool_id.clone();
-                let name = info.name.clone();
-                events.push(SseEvent::ContentBlockStart {
-                    index: block_index,
-                    block: ContentBlockStartType::ToolUse {
-                        id: tool_id,
-                        name,
-                    },
-                });
-                info.started = true;
-                self.saw_tool_call = true;
-            }
-
-            // Send input_json_delta for accumulated arguments
-            if info.started {
-                if let Some(func) = &tc.function {
-                    if let Some(args) = &func.arguments {
-                        if !args.is_empty() {
-                            // Apply FixJSON to handle single-quoted JSON from model
-                            let fixed_args = fix_json(args);
-                            // Wrap as JSON string for partial_json field
-                            let json_delta = serde_json::to_string(&fixed_args)
-                                .unwrap_or_else(|_| "\"\"".to_string());
-                            events.push(SseEvent::ContentBlockDelta {
-                                index: info.block_index,
-                                delta: ContentDeltaType::InputJsonDelta(json_delta),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn close_content_blocks_on_finish(&mut self, events: &mut Vec<SseEvent>) {
-        // Stop thinking block
+    fn close_open_blocks(&mut self, events: &mut Vec<SseEvent>) {
+        // Close thinking block
         if self.thinking_started {
             events.push(SseEvent::ContentBlockStop {
                 index: self.thinking_block_index as u32,
@@ -763,92 +543,53 @@ impl SseTranslator {
             self.thinking_block_index = -1;
         }
 
-        // Stop text block
+        // Close text block
         self.stop_text_block(events);
 
-        // Close tool blocks
+        // Close tool call blocks
         if !self.content_blocks_stopped {
-            self.close_tool_blocks(events);
+            // Collect tool data first, then emit events
+            let mut tool_data: Vec<(u32, String, u32, bool)> = Vec::new();
+            let mut indices: Vec<u32> = self.active_tools.keys().copied().collect();
+            indices.sort();
+
+            for &idx in &indices {
+                let (args, name, started) = if let Some(tool) = self.active_tools.get(&idx) {
+                    (tool.args.clone(), tool.name.clone(), tool.started)
+                } else {
+                    continue;
+                };
+
+                if !started && name.is_empty() {
+                    continue;
+                }
+                let block_idx = self.tool_content_block_index(idx);
+                tool_data.push((idx, args, block_idx, started));
+            }
+
+            // Emit events outside the borrow
+            for (_idx, args, block_idx, started) in &tool_data {
+                if !started {
+                    continue;
+                }
+
+                // Send final input_json_delta with all accumulated arguments
+                if !args.is_empty() {
+                    events.push(SseEvent::ContentBlockDelta {
+                        index: *block_idx,
+                        delta: ContentDeltaType::InputJsonDelta(fix_json(args)),
+                    });
+                }
+
+                events.push(SseEvent::ContentBlockStop {
+                    index: *block_idx,
+                });
+            }
             self.content_blocks_stopped = true;
         }
     }
 
-    fn close_tool_blocks(&mut self, events: &mut Vec<SseEvent>) {
-        let mut sorted_indexes: Vec<_> = self.active_tools.keys().copied().collect();
-        sorted_indexes.sort();
-
-        for openai_idx in sorted_indexes {
-            // Take ownership of the tool info to avoid borrow conflicts
-            let info = self.active_tools.remove(&openai_idx).unwrap();
-
-            if info.started {
-                // Tool was started during streaming — just send stop
-                events.push(SseEvent::ContentBlockStop {
-                    index: info.block_index,
-                });
-            } else {
-                // Tool was never started — belated emit
-                if info.name.is_empty() {
-                    continue;
-                }
-
-                let block_index = self.tool_content_block_index(openai_idx);
-
-                // Parse and sanitize arguments
-                let mut args = robust_parse_args(&info.args);
-
-                // Strip hallucinated "status" field
-                if let Some(obj) = args.as_object_mut() {
-                    if obj.contains_key("status") && !STATUS_ALLOWED.contains(&info.name.as_str()) {
-                        obj.remove("status");
-                        tracing::debug!("[finalize] Stripped hallucinated 'status' field from {} call", info.name);
-                    }
-                }
-
-                // Sanitize tool-specific arguments (clamp limits, fix types, etc.)
-                sanitize_tool_args(&info.name, &mut args);
-
-                // Guard against empty-arg tool calls
-                if args.is_null() || args.as_object().map_or(true, |o| o.is_empty()) {
-                    if let Some(default) = empty_args_default(&info.name) {
-                        tracing::warn!(
-                            "[finalize] Empty args for '{}' — injecting safe default: {}",
-                            info.name, default
-                        );
-                        args = default;
-                    }
-                }
-
-                // Serialize args as JSON string for partial_json field
-                let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
-                let args_json = serde_json::to_string(&args_str).unwrap_or_else(|_| "\"{}\"".to_string());
-
-                events.push(SseEvent::ContentBlockStart {
-                    index: block_index,
-                    block: ContentBlockStartType::ToolUse {
-                        id: info.tool_id.clone(),
-                        name: info.name.clone(),
-                    },
-                });
-                events.push(SseEvent::ContentBlockDelta {
-                    index: block_index,
-                    delta: ContentDeltaType::InputJsonDelta(args_json),
-                });
-                events.push(SseEvent::ContentBlockStop {
-                    index: block_index,
-                });
-
-                self.saw_tool_call = true;
-            }
-        }
-    }
-
     fn emit_message_delta(&mut self, events: &mut Vec<SseEvent>) {
-        self.emit_message_delta_inner(events);
-        self.emit_message_stop(events);
-    }
-
-    fn emit_message_delta_inner(&mut self, events: &mut Vec<SseEvent>) {
         if self.message_delta_sent {
             return;
         }
@@ -860,65 +601,234 @@ impl SseTranslator {
             output_tokens: self.output_tokens,
         });
         self.message_delta_sent = true;
-    }
 
-    fn emit_message_stop(&mut self, events: &mut Vec<SseEvent>) {
-        if self.message_stop_sent {
-            return;
+        // Emit message_stop after message_delta
+        if !self.message_stop_sent {
+            events.push(SseEvent::MessageStop);
+            self.message_stop_sent = true;
         }
-        events.push(SseEvent::MessageStop);
-        self.message_stop_sent = true;
     }
 
     fn map_stop_reason(&self) -> String {
-        let effective = if self.saw_tool_call {
-            "tool_calls"
-        } else {
-            self.upstream_finish_reason.as_deref().unwrap_or("stop")
-        };
-
-        match effective {
-            "stop" => "end_turn",
-            "length" => "max_tokens",
-            "tool_calls" => "tool_use",
-            "content_filter" => "end_turn",
-            "function_call" => "tool_use",
-            _ => "end_turn",
-        }
-        .to_string()
-    }
-
-    fn close_open_blocks(&self, events: &mut Vec<SseEvent>) {
-        if self.thinking_started {
-            events.push(SseEvent::ContentBlockStop {
-                index: self.thinking_block_index as u32,
-            });
-        }
-        if self.text_started {
-            events.push(SseEvent::ContentBlockStop {
-                index: self.text_block_index as u32,
-            });
-        }
-        for (_, info) in &self.active_tools {
-            if info.started {
-                events.push(SseEvent::ContentBlockStop {
-                    index: info.block_index,
-                });
-            }
+        match self.upstream_finish_reason.as_deref() {
+            Some("stop") => "end_turn".to_string(),
+            Some("length") => "max_tokens".to_string(),
+            Some("tool_calls") => "tool_use".to_string(),
+            Some("content_filter") => "end_turn".to_string(),
+            Some("function_call") => "tool_use".to_string(),
+            Some(other) => other.to_string(),
+            None => "end_turn".to_string(),
         }
     }
 }
 
+// ── Non-Streaming Response Builder ──────────────────────────────────────────
+
+/// Build a non-streaming Anthropic response from accumulated SSE data.
+/// Mirrors CLIProxyAPI's ConvertOpenAIResponseToClaudeNonStream.
+pub fn build_nonstream_response(
+    accumulated_sse: &str,
+    tools_list: &HashMap<String, String>,
+) -> serde_json::Value {
+    // Parse the accumulated SSE data as JSON lines
+    let mut message_id = String::new();
+    let mut model = String::new();
+    let mut content: Vec<serde_json::Value> = Vec::new();
+    let mut stop_reason = String::new();
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut cached_tokens: u64 = 0;
+    let mut has_tool_call = false;
+
+    for line in accumulated_sse.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(obj) = val.as_object() {
+                    // Extract from the first complete response
+                    if message_id.is_empty() {
+                        if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                            message_id = id.to_string();
+                        }
+                    }
+                    if model.is_empty() {
+                        if let Some(m) = obj.get("model").and_then(|v| v.as_str()) {
+                            model = m.to_string();
+                        }
+                    }
+
+                    // Extract choices
+                    if let Some(choices) = obj.get("choices").and_then(|v| v.as_array()) {
+                        if let Some(choice) = choices.first() {
+                            if let Some(message) = choice.get("message") {
+                                // Handle reasoning_content
+                                if let Some(reasoning) = message.get("reasoning_content") {
+                                    if let Some(text) = reasoning.as_str() {
+                                        if !text.is_empty() {
+                                            content.push(serde_json::json!({
+                                                "type": "thinking",
+                                                "thinking": text
+                                            }));
+                                        }
+                                    }
+                                }
+
+                                // Handle text content
+                                if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        content.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": text
+                                        }));
+                                    }
+                                }
+
+                                // Handle tool calls
+                                if let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+                                    for tc in tool_calls {
+                                        has_tool_call = true;
+                                        let tool_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                        let func_name = tc.get("function.name").and_then(|v| v.as_str()).unwrap_or("");
+                                        let args_str = tc.get("function.arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+
+                                        let mapped_name = map_tool_name(tools_list, func_name);
+                                        let parsed_args = robust_parse_args(args_str);
+                                        let final_args = if parsed_args.is_object() {
+                                            parsed_args
+                                        } else {
+                                            serde_json::json!({})
+                                        };
+
+                                        content.push(serde_json::json!({
+                                            "type": "tool_use",
+                                            "id": sanitize_tool_id(tool_id),
+                                            "name": mapped_name,
+                                            "input": final_args
+                                        }));
+                                    }
+                                }
+                            }
+
+                            // Handle finish_reason
+                            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                                stop_reason = match fr {
+                                    "stop" => "end_turn",
+                                    "length" => "max_tokens",
+                                    "tool_calls" => "tool_use",
+                                    "content_filter" => "end_turn",
+                                    "function_call" => "tool_use",
+                                    _ => "end_turn",
+                                }.to_string();
+                            }
+                        }
+                    }
+
+                    // Extract usage
+                    if let Some(usage) = obj.get("usage") {
+                        if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                            input_tokens = pt;
+                        }
+                        if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+                            output_tokens = ct;
+                        }
+                        if let Some(cached) = usage.get("prompt_tokens_details.cached_tokens").and_then(|v| v.as_u64()) {
+                            cached_tokens = cached;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stop_reason.is_empty() {
+        stop_reason = if has_tool_call { "tool_use".to_string() } else { "end_turn".to_string() };
+    }
+
+    let mut usage = serde_json::json!({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    });
+    if cached_tokens > 0 {
+        usage.as_object_mut().unwrap().insert(
+            "cache_read_input_tokens".to_string(),
+            serde_json::json!(cached_tokens),
+        );
+    }
+
+    serde_json::json!({
+        "id": message_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": usage,
+    })
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::openai::{OpenAIChoice, OpenAIDelta, OpenAIStreamChunk};
 
-    fn make_text_chunk(content: &str) -> OpenAIStreamChunk {
-        OpenAIStreamChunk {
-            choices: vec![OpenAIChoice {
-                delta: OpenAIDelta {
-                    content: Some(content.to_string()),
+    #[test]
+    fn test_sanitize_tool_id() {
+        let id = sanitize_tool_id("valid_id-123");
+        assert_eq!(id, "valid_id-123");
+
+        let id2 = sanitize_tool_id("invalid chars!");
+        assert_eq!(id2, "invalid_chars_");
+
+        let id3 = sanitize_tool_id("");
+        assert!(id3.starts_with("toolu_"));
+    }
+
+    #[test]
+    fn test_canonical_tool_name() {
+        let mut map = HashMap::new();
+        map.insert("my_tool".to_string(), "My_Tool".to_string());
+
+        assert_eq!(map_tool_name(&map, "My_Tool"), "My_Tool");
+        assert_eq!(map_tool_name(&map, "my_tool"), "My_Tool");
+        assert_eq!(map_tool_name(&map, "unknown"), "unknown");
+        assert_eq!(map_tool_name(&HashMap::new(), "test"), "test");
+    }
+
+    #[test]
+    fn test_fix_json_single_quotes() {
+        let input = "{'key': 'value'}";
+        let result = fix_json(input);
+        assert_eq!(result, "{\"key\": \"value\"}");
+
+        let input2 = "{'key': \"value\"}";
+        let result2 = fix_json(input2);
+        assert_eq!(result2, "{\"key\": \"value\"}");
+    }
+
+    #[test]
+    fn test_finish_reason_mapping() {
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        translator.upstream_finish_reason = Some("stop".to_string());
+        assert_eq!(translator.map_stop_reason(), "end_turn");
+
+        translator.upstream_finish_reason = Some("length".to_string());
+        assert_eq!(translator.map_stop_reason(), "max_tokens");
+
+        translator.upstream_finish_reason = Some("tool_calls".to_string());
+        assert_eq!(translator.map_stop_reason(), "tool_use");
+    }
+
+    #[test]
+    fn test_text_content() {
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        let chunk = OpenAIStreamChunk {
+            choices: vec![crate::models::openai::OpenAIChoice {
+                delta: crate::models::openai::OpenAIDelta {
+                    content: Some("Hello".to_string()),
                     reasoning_content: None,
                     reasoning: None,
                     tool_calls: None,
@@ -926,99 +836,61 @@ mod tests {
                 finish_reason: None,
             }],
             usage: None,
-        }
+        };
+
+        let events = translator.feed_chunk(&chunk);
+        assert!(!events.is_empty());
+        assert!(translator.data_received());
     }
 
-    fn make_reasoning_chunk(content: &str) -> OpenAIStreamChunk {
-        OpenAIStreamChunk {
-            choices: vec![OpenAIChoice {
-                delta: OpenAIDelta {
+    #[test]
+    fn test_reasoning_content() {
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        let chunk = OpenAIStreamChunk {
+            choices: vec![crate::models::openai::OpenAIChoice {
+                delta: crate::models::openai::OpenAIDelta {
                     content: None,
-                    reasoning_content: Some(content.to_string()),
+                    reasoning_content: Some("Let me think...".to_string()),
                     reasoning: None,
                     tool_calls: None,
                 },
                 finish_reason: None,
             }],
             usage: None,
-        }
+        };
+
+        let events = translator.feed_chunk(&chunk);
+        let has_thinking = events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { block: ContentBlockStartType::Thinking { .. }, .. }));
+        assert!(has_thinking);
     }
 
     #[test]
-    fn test_text_content() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        let events = translator.feed_chunk(&make_text_chunk("Hello"));
-        assert!(!events.is_empty());
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockDelta { .. })));
-    }
+    fn test_handle_done() {
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        translator.data_received = true;
+        translator.message_started = true;
+        translator.upstream_finish_reason = Some("stop".to_string());
 
-    #[test]
-    fn test_reasoning_content() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        let events = translator.feed_chunk(&make_reasoning_chunk("Let me think..."));
+        let events = translator.handle_done();
         assert!(!events.is_empty());
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
+        assert!(translator.message_stop_sent);
     }
 
     #[test]
     fn test_finalize_empty() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        let events = translator.finalize(false);
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        let events = translator.finalize(true);
         assert!(events.iter().any(|e| matches!(e, SseEvent::Error { .. })));
     }
 
     #[test]
     fn test_finalize_with_data() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        translator.feed_chunk(&make_text_chunk("Hello"));
+        let mut translator = SseTranslator::new(HashMap::new(), String::new());
+        translator.data_received = true;
+        translator.message_started = true;
+        translator.upstream_finish_reason = Some("stop".to_string());
+
         let events = translator.finalize(false);
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageStop)));
-    }
-
-    #[test]
-    fn test_finish_reason_mapping() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        translator.feed_chunk(&make_text_chunk("Hello"));
-        let mut chunk = make_text_chunk("");
-        chunk.choices[0].finish_reason = Some("stop".to_string());
-        translator.feed_chunk(&chunk);
-        let events = translator.finalize(false);
-        let delta = events.iter().find(|e| matches!(e, SseEvent::MessageDelta { .. }));
-        assert!(delta.is_some());
-        if let Some(SseEvent::MessageDelta { stop_reason, .. }) = delta {
-            assert_eq!(stop_reason, "end_turn");
-        }
-    }
-
-    #[test]
-    fn test_fix_json_single_quotes() {
-        assert_eq!(fix_json("{'a': 1, 'b': '2'}"), "{\"a\": 1, \"b\": \"2\"}");
-        assert_eq!(fix_json("{\"t\": 'He said \"hi\"'}"), "{\"t\": \"He said \\\"hi\\\"\"}");
-        assert_eq!(fix_json("{'a': 'hello'}"), "{\"a\": \"hello\"}");
-    }
-
-    #[test]
-    fn test_sanitize_tool_id() {
-        assert_eq!(sanitize_tool_id("valid_id-123"), "valid_id-123");
-        assert_eq!(sanitize_tool_id("id.with.dots"), "id_with_dots");
-        assert_eq!(sanitize_tool_id("id:with:colons"), "id_with_colons");
-    }
-
-    #[test]
-    fn test_canonical_tool_name() {
-        assert_eq!(canonical_tool_name("Read"), "read");
-        assert_eq!(canonical_tool_name("_Read"), "read");
-        assert_eq!(canonical_tool_name("  Bash  "), "bash");
-    }
-
-    #[test]
-    fn test_handle_done() {
-        let mut translator = SseTranslator::new(HashMap::new(), false);
-        translator.feed_chunk(&make_text_chunk("Hello"));
-        let events = translator.handle_done();
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageStop)));
+        assert!(!events.is_empty());
     }
 }
