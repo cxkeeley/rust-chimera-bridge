@@ -146,7 +146,9 @@ async fn handle_nonstreaming_response(
     let mut req_builder = state.http_client
         .post(&state.config.upstream.target_url)
         .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
+        .header("Accept", "text/event-stream")
+        .header("User-Agent", "cli-proxy-openai-compat")
+        .header("Cache-Control", "no-cache");
 
     if !state.config.upstream.token.is_empty() {
         req_builder = req_builder.header("Authorization", format!("Bearer {}", state.config.upstream.token));
@@ -303,7 +305,9 @@ async fn start_proxy_stream(
     let mut req_builder = http_client
         .post(&config.upstream.target_url)
         .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
+        .header("Accept", "text/event-stream")
+        .header("User-Agent", "cli-proxy-openai-compat")
+        .header("Cache-Control", "no-cache");
 
     if !config.upstream.token.is_empty() {
         req_builder = req_builder.header("Authorization", format!("Bearer {}", config.upstream.token));
@@ -352,6 +356,27 @@ async fn start_proxy_stream(
                         send_events(&tx, &events)?;
                     }
                 }
+
+                // Also try to parse raw JSON lines that don't have the data: prefix
+                // (some upstreams send malformed SSE without the data: prefix)
+                if lines.is_empty() {
+                    let chunk_str = String::from_utf8_lossy(&chunk);
+                    for line in chunk_str.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") || trimmed.starts_with("id:") || trimmed.starts_with("retry:") {
+                            continue;
+                        }
+                        if trimmed == "[DONE]" {
+                            let done_events = translator.handle_done();
+                            send_events(&tx, &done_events)?;
+                            return Ok(());
+                        }
+                        if let Ok(chunk_data) = serde_json::from_str::<OpenAIStreamChunk>(trimmed) {
+                            let events = translator.feed_chunk(&chunk_data);
+                            send_events(&tx, &events)?;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!("[handler] Stream read error: {:?}", e);
@@ -363,8 +388,11 @@ async fn start_proxy_stream(
     }
 
     // Stream ended — finalize
-    let final_events = translator.finalize(false);
-    send_events(&tx, &final_events)?;
+    // Feed a synthetic [DONE] marker through the translator so pending
+    // response.completed events are still emitted exactly once.
+    // (mirrors CLIProxyAPI's openai_compat_executor.go behavior)
+    let done_events = translator.handle_done();
+    send_events(&tx, &done_events)?;
 
     Ok(())
 }

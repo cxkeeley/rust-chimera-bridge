@@ -151,8 +151,8 @@ pub fn translate_request(
         model: config.upstream.model.clone(),
         messages,
         stream: true,
-        temperature: Some(anthropic.temperature.unwrap_or(config.model.temperature)),
-        top_p: anthropic.top_p,
+        temperature: anthropic.temperature,
+        top_p: if anthropic.temperature.is_none() { anthropic.top_p } else { None },
         max_tokens: Some(anthropic.max_tokens.unwrap_or(config.model.max_tokens)),
         tools,
         tool_choice,
@@ -180,6 +180,23 @@ pub fn translate_request(
             }
         }
     }
+
+    // disable_parallel_tool_use → parallel_tool_calls (mirrors CLIProxyAPI)
+    if let Some(disable) = anthropic.disable_parallel_tool_use {
+        req.parallel_tool_calls = Some(!disable);
+    }
+
+    // metadata passthrough (mirrors CLIProxyAPI)
+    if let Some(metadata) = &anthropic.metadata {
+        req.user = req.user.or_else(|| {
+            metadata.get("user_id").and_then(|v| v.as_str()).map(|s| s.to_string())
+        });
+    }
+
+    // stream_options.include_usage = true (mirrors CLIProxyAPI)
+    // Request usage data in the final streaming chunk so that token statistics
+    // are captured even when the upstream is an OpenAI-compatible provider.
+    req.stream_options = Some(serde_json::json!({"include_usage": true}));
 
     // Thinking: Convert Claude thinking.budget_tokens to OpenAI reasoning_effort
     // Mirrors CLIProxyAPI's ConvertClaudeRequestToOpenAI thinking handling exactly.
