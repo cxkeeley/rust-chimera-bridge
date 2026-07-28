@@ -229,6 +229,7 @@ pub struct SseTranslator {
     upstream_finish_reason: Option<String>,
     input_tokens: u32,
     output_tokens: u32,
+    cached_tokens: u32,
     data_received: bool,
     tools_list: HashMap<String, String>,
     message_started: bool,
@@ -253,6 +254,7 @@ impl SseTranslator {
             upstream_finish_reason: None,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
             data_received: false,
             tools_list,
             message_started: false,
@@ -274,11 +276,22 @@ impl SseTranslator {
         let choice = &chunk.choices[0];
         let delta = &choice.delta;
 
-        // Initialize message_id from first chunk
-        // (CLIProxyAPI reads these from the root of the JSON)
-        // We don't have root-level id in our struct, so we generate it
+        // Initialize message_id and model from the first chunk
+        // (mirrors CLIProxyAPI's root.Get("id") and root.Get("model"))
         if !self.message_started {
-            self.message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
+            if let Some(ref id) = chunk.id {
+                if !id.is_empty() {
+                    self.message_id = id.clone();
+                }
+            }
+            if self.message_id.is_empty() {
+                self.message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace("-", ""));
+            }
+            if let Some(ref model) = chunk.model {
+                if !model.is_empty() {
+                    self.model = model.clone();
+                }
+            }
             self.data_received = true;
         }
 
@@ -423,14 +436,37 @@ impl SseTranslator {
         }
 
         // Handle usage information (comes in a later chunk with finish_reason)
+        // Mirrors CLIProxyAPI's extractOpenAIUsage exactly.
         if let Some(ref usage) = chunk.usage {
             if self.upstream_finish_reason.is_some() {
-                if let Some(pt) = usage.prompt_tokens {
-                    self.input_tokens = pt;
+                let mut pt = 0u32;
+                let mut ct = 0u32;
+                let mut cached = 0u32;
+
+                if let Some(prompt) = usage.prompt_tokens {
+                    pt = prompt;
                 }
-                if let Some(ct) = usage.completion_tokens {
-                    self.output_tokens = ct;
+                if let Some(completion) = usage.completion_tokens {
+                    ct = completion;
                 }
+                if let Some(ref details) = usage.prompt_tokens_details {
+                    if let Some(c) = details.cached_tokens {
+                        cached = c;
+                    }
+                }
+
+                // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
+                if cached > 0 {
+                    if pt >= cached {
+                        pt -= cached;
+                    } else {
+                        pt = 0;
+                    }
+                }
+
+                self.input_tokens = pt;
+                self.output_tokens = ct;
+                self.cached_tokens = cached;
 
                 // Send message_delta with usage
                 self.emit_message_delta(&mut events);
@@ -599,6 +635,7 @@ impl SseTranslator {
             stop_reason,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
         });
         self.message_delta_sent = true;
 
@@ -826,6 +863,8 @@ mod tests {
     fn test_text_content() {
         let mut translator = SseTranslator::new(HashMap::new(), String::new());
         let chunk = OpenAIStreamChunk {
+            id: None,
+            model: None,
             choices: vec![crate::models::openai::OpenAIChoice {
                 delta: crate::models::openai::OpenAIDelta {
                     content: Some("Hello".to_string()),
@@ -847,6 +886,8 @@ mod tests {
     fn test_reasoning_content() {
         let mut translator = SseTranslator::new(HashMap::new(), String::new());
         let chunk = OpenAIStreamChunk {
+            id: None,
+            model: None,
             choices: vec![crate::models::openai::OpenAIChoice {
                 delta: crate::models::openai::OpenAIDelta {
                     content: None,

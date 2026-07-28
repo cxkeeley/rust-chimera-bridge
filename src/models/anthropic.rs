@@ -167,7 +167,7 @@ pub enum SseEvent {
     ContentBlockStart { index: u32, block: ContentBlockStartType },
     ContentBlockDelta { index: u32, delta: ContentDeltaType },
     ContentBlockStop { index: u32 },
-    MessageDelta { stop_reason: String, input_tokens: u32, output_tokens: u32 },
+    MessageDelta { stop_reason: String, input_tokens: u32, output_tokens: u32, cached_tokens: u32 },
     MessageStop,
     Error { message: String },
 }

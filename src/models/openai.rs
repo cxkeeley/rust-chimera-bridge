@@ -83,6 +83,10 @@ pub struct OpenAIFunctionDef {
 /// A single SSE chunk from the upstream OpenAI-compatible API.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenAIStreamChunk {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub choices: Vec<OpenAIChoice>,
     pub usage: Option<OpenAIUsage>,
 }
@@ -122,4 +126,12 @@ pub struct OpenAIFunctionDelta {
 pub struct OpenAIUsage {
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PromptTokensDetails {
+    #[serde(default)]
+    pub cached_tokens: Option<u32>,
 }

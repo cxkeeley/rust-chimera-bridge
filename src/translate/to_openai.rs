@@ -24,8 +24,30 @@ fn convert_budget_to_level(budget: i64) -> Option<&'static str> {
     }
 }
 
-/// Check if text is the Claude Code attribution/billing header.
-/// Mirrors CLIProxyAPI's util.IsClaudeCodeAttributionSystemText.
+/// Check if a thinking signature is a valid GPT reasoning signature.
+/// Mirrors CLIProxyAPI's IsValidGPTReasoningSignature — validates the
+/// Fernet-like outer format (gAAAA prefix, base64url, proper structure).
+fn is_valid_gpt_reasoning_signature(sig: &str) -> bool {
+    let sig = sig.trim();
+    if sig.is_empty() || sig.len() > 32 * 1024 * 1024 {
+        return false;
+    }
+    // Must start with gAAAA (Fernet token prefix)
+    if !sig.starts_with("gAAAA") {
+        return false;
+    }
+    // Must be valid base64url
+    if sig.contains('#') {
+        return false;
+    }
+    for c in sig.chars() {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '=' => continue,
+            _ => return false,
+        }
+    }
+    true
+}
 fn is_claude_code_attribution(text: &str) -> bool {
     text.trim_start().starts_with("x-anthropic-billing-header:")
 }
@@ -363,7 +385,7 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                 });
             }
             ContentBlockItem::Thinking { thinking, signature: Some(sig) }
-                if !sig.trim().is_empty() && !thinking.trim().is_empty() =>
+                if is_valid_gpt_reasoning_signature(sig) && !thinking.trim().is_empty() =>
             {
                 reasoning_parts.push(thinking.clone());
             }

@@ -63,11 +63,18 @@ pub fn format_sse_event(event: &SseEvent) -> String {
                 index
             )
         }
-        SseEvent::MessageDelta { stop_reason, input_tokens, output_tokens } => {
-            format!(
-                "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}\n\n",
-                stop_reason, input_tokens, output_tokens
-            )
+        SseEvent::MessageDelta { stop_reason, input_tokens, output_tokens, cached_tokens } => {
+            if *cached_tokens > 0 {
+                format!(
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"cache_read_input_tokens\":{}}}}}\n\n",
+                    stop_reason, input_tokens, output_tokens, cached_tokens
+                )
+            } else {
+                format!(
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}\n\n",
+                    stop_reason, input_tokens, output_tokens
+                )
+            }
         }
         SseEvent::MessageStop => {
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string()
