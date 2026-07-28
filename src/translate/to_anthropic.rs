@@ -170,7 +170,7 @@ fn fix_json(input: &str) -> String {
 /// Robustly parse raw JSON arguments string into a Value.
 fn robust_parse_args(raw: &str) -> serde_json::Value {
     if raw.is_empty() {
-        return serde_json::Value::Null;
+        return serde_json::Value::Object(serde_json::Map::new());
     }
 
     // Step 1: Fix single-quoted JSON
@@ -196,7 +196,10 @@ fn robust_parse_args(raw: &str) -> serde_json::Value {
         }
     }
 
-    serde_json::Value::Null
+    // Step 4: Absolute fallback — return empty object instead of null
+    // so the Claude Code CLI never receives "input": null for a tool call.
+    // A null input causes "input JSON failed to parse" errors on the client.
+    serde_json::Value::Object(serde_json::Map::new())
 }
 
 // ── Tool Call State ─────────────────────────────────────────────────────────

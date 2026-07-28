@@ -50,9 +50,16 @@ pub fn format_sse_event(event: &SseEvent) -> String {
                     )
                 }
                 ContentDeltaType::InputJsonDelta(json) => {
+                    // JSON-escape the partial_json value so embedded quotes,
+                    // newlines, or other special characters from malformed
+                    // upstream tool call arguments don't break the outer SSE
+                    // JSON structure. (The upstream may return single-quoted,
+                    // truncated, or otherwise broken JSON that fix_json()
+                    // partially repairs but may still contain problematic chars.)
+                    let escaped = serde_json::to_string(json).unwrap_or_else(|_| "\"\"".to_string());
                     format!(
                         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}\n\n",
-                        index, json
+                        index, escaped
                     )
                 }
             }
