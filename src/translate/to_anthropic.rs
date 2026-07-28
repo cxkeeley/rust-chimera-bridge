@@ -438,40 +438,42 @@ impl SseTranslator {
             }
         }
 
-        // Handle usage information (comes in a later chunk with finish_reason)
-        // Mirrors CLIProxyAPI's extractOpenAIUsage exactly.
+        // Handle usage information — read from every chunk (the upstream may
+        // send usage in a separate chunk before or without finish_reason).
+        // Mirrors main branch behavior: always capture usage data, but only
+        // emit message_delta when finish_reason is known.
         if let Some(ref usage) = chunk.usage {
+            let mut pt = 0u32;
+            let mut ct = 0u32;
+            let mut cached = 0u32;
+
+            if let Some(prompt) = usage.prompt_tokens {
+                pt = prompt;
+            }
+            if let Some(completion) = usage.completion_tokens {
+                ct = completion;
+            }
+            if let Some(ref details) = usage.prompt_tokens_details {
+                if let Some(c) = details.cached_tokens {
+                    cached = c;
+                }
+            }
+
+            // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
+            if cached > 0 {
+                if pt >= cached {
+                    pt -= cached;
+                } else {
+                    pt = 0;
+                }
+            }
+
+            self.input_tokens = pt;
+            self.output_tokens = ct;
+            self.cached_tokens = cached;
+
+            // Only emit message_delta when finish_reason is known
             if self.upstream_finish_reason.is_some() {
-                let mut pt = 0u32;
-                let mut ct = 0u32;
-                let mut cached = 0u32;
-
-                if let Some(prompt) = usage.prompt_tokens {
-                    pt = prompt;
-                }
-                if let Some(completion) = usage.completion_tokens {
-                    ct = completion;
-                }
-                if let Some(ref details) = usage.prompt_tokens_details {
-                    if let Some(c) = details.cached_tokens {
-                        cached = c;
-                    }
-                }
-
-                // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
-                if cached > 0 {
-                    if pt >= cached {
-                        pt -= cached;
-                    } else {
-                        pt = 0;
-                    }
-                }
-
-                self.input_tokens = pt;
-                self.output_tokens = ct;
-                self.cached_tokens = cached;
-
-                // Send message_delta with usage
                 self.emit_message_delta(&mut events);
             }
         }
