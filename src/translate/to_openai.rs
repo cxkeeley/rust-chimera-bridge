@@ -236,18 +236,26 @@ pub fn translate_request(
             }
             "adaptive" | "auto" => {
                 // Check output_config.effort first (Claude 4.6+)
+                // Mirrors CLIProxyAPI's extractClaudeConfig: only set
+                // reasoning_effort when effort is explicitly present.
+                let mut has_effort = false;
                 if let Some(oc) = &anthropic.output_config {
                     if let Some(effort) = &oc.effort {
                         let effort = effort.to_lowercase();
                         if !effort.is_empty() {
-                            req.reasoning_effort = Some(effort);
+                            has_effort = true;
+                            match effort.as_str() {
+                                "none" => req.reasoning_effort = Some("none".to_string()),
+                                "auto" => req.reasoning_effort = Some("auto".to_string()),
+                                _ => req.reasoning_effort = Some(effort),
+                            }
                         }
                     }
                 }
-                // Default to "xhigh" for adaptive thinking without explicit effort
-                // (mirrors CLIProxyAPI's LevelXHigh default)
-                if req.reasoning_effort.is_none() {
-                    req.reasoning_effort = Some("xhigh".to_string());
+                // If no explicit effort, passthrough (don't set reasoning_effort)
+                // Mirrors CLIProxyAPI's extractClaudeConfig returning empty config.
+                if !has_effort {
+                    // Leave reasoning_effort unset — let upstream decide default
                 }
             }
             "disabled" => {
