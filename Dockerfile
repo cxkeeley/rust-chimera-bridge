@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY ./target/release/chimera-bridge /app/chimera-bridge
 
-EXPOSE 57123
+ARG BRIDGE_PORT=57123
+EXPOSE ${BRIDGE_PORT}
 
 CMD ["/app/chimera-bridge"]

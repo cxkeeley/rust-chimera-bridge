@@ -22,3 +22,30 @@ services:
       options:
         max-size: '10m'
         max-file: '3'
+
+  bridge-v2:
+    build:
+      context: .
+      args:
+        BRIDGE_PORT: 57124
+    container_name: rust-chimera-bridge-v2
+    ports:
+      - '57124:57124'
+    env_file:
+      - .env.v2
+    restart: unless-stopped
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    healthcheck:
+      test:
+        ['CMD', 'curl', '-f', 'http://localhost:57124/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
