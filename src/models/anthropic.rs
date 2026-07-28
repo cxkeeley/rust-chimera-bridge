@@ -182,6 +182,7 @@ pub enum ContentBlockStartType {
 
 /// The type of delta within a content block.
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 pub enum ContentDeltaType {
     TextDelta(String),
     ThinkingDelta(String),

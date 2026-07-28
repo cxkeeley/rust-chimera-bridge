@@ -1,6 +1,6 @@
 [server]
 host = "0.0.0.0"
-port = 57123
+port = 57124
 max_payload_size = 52428800
 
 [upstream]

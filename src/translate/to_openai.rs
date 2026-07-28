@@ -36,10 +36,10 @@ fn normalize_schema_properties(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut new_map = map.clone();
-            if new_map.get("type").and_then(|t| t.as_str()) == Some("object") {
-                if !new_map.contains_key("properties") {
-                    new_map.insert("properties".to_string(), Value::Object(serde_json::Map::new()));
-                }
+            if new_map.get("type").and_then(|t| t.as_str()) == Some("object")
+                && !new_map.contains_key("properties")
+            {
+                new_map.insert("properties".to_string(), Value::Object(serde_json::Map::new()));
             }
             for (key, val) in new_map.clone().iter() {
                 new_map.insert(key.clone(), normalize_schema_properties(val));
@@ -345,14 +345,10 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     },
                 });
             }
-            ContentBlockItem::Thinking { thinking, signature } => {
-                // Only map thinking to reasoning_content for assistant messages
-                // with valid signatures (mirrors CLIProxyAPI's shouldMapClaudeThinkingToGPTReasoning)
-                if let Some(sig) = signature {
-                    if !sig.trim().is_empty() && !thinking.trim().is_empty() {
-                        reasoning_parts.push(thinking.clone());
-                    }
-                }
+            ContentBlockItem::Thinking { thinking, signature: Some(sig) }
+                if !sig.trim().is_empty() && !thinking.trim().is_empty() =>
+            {
+                reasoning_parts.push(thinking.clone());
             }
             _ => {}
         }

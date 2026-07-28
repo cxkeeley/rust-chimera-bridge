@@ -340,7 +340,7 @@ async fn start_proxy_stream(
             Ok(chunk) => {
                 let lines = parser.feed(&chunk);
                 for line in &lines {
-                    if line == &"[DONE]" {
+                    if line == "[DONE]" {
                         let done_events = translator.handle_done();
                         send_events(&tx, &done_events)?;
                         return Ok(());

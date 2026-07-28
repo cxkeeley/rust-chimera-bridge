@@ -28,21 +28,17 @@ impl SseParser {
         }
 
         let mut results = Vec::new();
-        loop {
-            if let Some(pos) = self.buffer.find("\n\n") {
-                let block = self.buffer[..pos].to_string();
-                self.buffer = self.buffer[pos + 2..].to_string();
+        while let Some(pos) = self.buffer.find("\n\n") {
+            let block = self.buffer[..pos].to_string();
+            self.buffer = self.buffer[pos + 2..].to_string();
 
-                for line in block.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        let trimmed = data.trim();
-                        if !trimmed.is_empty() {
-                            results.push(trimmed.to_string());
-                        }
+            for line in block.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    let trimmed = data.trim();
+                    if !trimmed.is_empty() {
+                        results.push(trimmed.to_string());
                     }
                 }
-            } else {
-                break;
             }
         }
         results
