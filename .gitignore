@@ -25,5 +25,6 @@ Thumbs.db
 # Logs
 *.log
 
-# Docs (contains API keys & credentials)
+# Docs (contains API keys & credentials — but allow architecture docs)
 docs/
+!docs/SSE-STREAMING-ARCHITECTURE.md
