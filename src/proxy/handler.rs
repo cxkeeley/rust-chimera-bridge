@@ -463,8 +463,11 @@ async fn start_proxy_stream(
                 let lines = parser.feed(&chunk);
                 for line in &lines {
                     if line == "[DONE]" {
-                        let done_events = translator.handle_done();
-                        send_events(&tx, &done_events)?;
+                        // [DONE] is a no-op in the 9Router-aligned architecture.
+                        // message_stop was already emitted inside feed_chunk()
+                        // when finish_reason was processed. If the stream ends
+                        // without [DONE], the EOF fallback at the bottom of this
+                        // function handles it via finalize().
                         return Ok(());
                     }
 
@@ -476,12 +479,9 @@ async fn start_proxy_stream(
                 }
 
                 // NOTE: The SseParser handles all data: prefixed lines correctly.
-                // A secondary raw-JSON parse path was removed here because it caused
-                // duplicate event processing — when chunk boundaries split SSE data
-                // across TCP packets, the raw bytes (still containing "data: " prefix)
-                // sometimes accidentally parsed as valid JSON, double-feeding the
-                // translator and causing repeated responses.
-                // 9Router handles this without a fallback path — one parser, one path.
+                // No secondary fallback path needed — matches 9Router's single-path
+                // design. A previous raw-JSON fallback was removed in v2 because
+                // it caused duplicate event processing.
             }
             Err(e) => {
                 tracing::error!("[handler] Stream read error: {:?}", e);
@@ -492,11 +492,8 @@ async fn start_proxy_stream(
         }
     }
 
-    // Stream ended — finalize
-    // Feed a synthetic [DONE] marker through the translator so pending
-    // response.completed events are still emitted exactly once.
-    // (mirrors CLIProxyAPI's openai_compat_executor.go behavior)
-    let done_events = translator.handle_done();
+    // Stream ended — finalize (EOF safety net, for upstreams that don't send [DONE])
+    let done_events = translator.finalize(false);
     send_events(&tx, &done_events)?;
 
     Ok(())

@@ -23,6 +23,33 @@ services:
         max-size: '10m'
         max-file: '3'
 
+  bridge-v3:
+    build:
+      context: .
+      args:
+        BRIDGE_PORT: 57125
+    container_name: rust-chimera-bridge-v3
+    ports:
+      - '57125:57125'
+    env_file:
+      - .env.v3
+    restart: unless-stopped
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    healthcheck:
+      test:
+        ['CMD', 'curl', '-f', 'http://localhost:57125/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+
   bridge-v2:
     build:
       context: .
@@ -40,6 +67,33 @@ services:
     healthcheck:
       test:
         ['CMD', 'curl', '-f', 'http://localhost:57124/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+  bridge-v3:
+    build:
+      context: .
+      args:
+        BRIDGE_PORT: 57125
+    container_name: rust-chimera-bridge-v3
+    ports:
+      - '57125:57125'
+    env_file:
+      - .env.v3
+    restart: unless-stopped
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    healthcheck:
+      test:
+        ['CMD', 'curl', '-f', 'http://localhost:57125/health']
       interval: 15s
       timeout: 5s
       retries: 3

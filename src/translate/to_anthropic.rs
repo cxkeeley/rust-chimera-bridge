@@ -493,7 +493,11 @@ impl SseTranslator {
             }
         }
 
-        // Handle finish_reason
+        // Handle finish_reason — mirrors 9Router's openai-to-claude.js:224-257
+        // 9Router emits message_stop directly in the finish_reason handler, all
+        // in one shot: close blocks → message_delta → message_stop. No separate
+        // [DONE] handler. Uses whatever usage we have (possibly zero), matching
+        // 9Router's `state.usage || { input_tokens: 0, output_tokens: 0 }`.
         if let Some(ref finish_reason) = choice.finish_reason {
             if !finish_reason.is_empty() {
                 let reason = if self.saw_tool_call {
@@ -505,65 +509,38 @@ impl SseTranslator {
                 };
                 self.upstream_finish_reason = Some(reason);
 
-                // Close open content blocks
+                // Step 1: Close open content blocks
                 self.close_open_blocks(&mut events);
 
-                // Don't send message_delta here — wait for usage or [DONE]
+                // Step 2: message_delta (with whatever usage we have — like 9Router)
+                if !self.message_delta_sent {
+                    self.emit_message_delta(&mut events);
+                }
+
+                // Step 3: message_stop — always last, in the same chunk
+                // (matches 9Router exactly)
+                if !self.message_stop_sent {
+                    events.push(SseEvent::MessageStop);
+                    self.message_stop_sent = true;
+                }
             }
         }
 
-        // Emit message_delta only when both finish_reason AND usage are known.
-        // The upstream sends finish_reason and usage in separate chunks, so we
-        // wait until a chunk arrives that has both (or usage arrives after
-        // finish_reason was already set). Mirrors dev branch behavior exactly.
-        if self.upstream_finish_reason.is_some() && !self.message_delta_sent
-            && (self.input_tokens > 0 || self.output_tokens > 0)
-        {
-            self.emit_message_delta(&mut events);
-        }
-
         events
     }
 
-    /// Handle the [DONE] marker — close all open blocks and emit final events.
-    /// Mirrors 9Router's approach: message_stop is always the very last event,
-    /// emitted only here and in finalize(), never inside emit_message_delta().
-    pub fn handle_done(&mut self) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-
-        // 1. Send message_delta first if needed (this carries stop_reason + usage)
-        if self.upstream_finish_reason.is_some() && !self.message_delta_sent {
-            self.emit_message_delta(&mut events);
-        }
-
-        // 2. Close all open content blocks (text, thinking, tool calls).
-        //    This runs AFTER message_delta because close_open_blocks may emit
-        //    InputJsonDelta deltas — those must arrive before message_stop.
-        //    In normal flow message_delta was already sent by feed_chunk() when
-        //    finish_reason arrived, so this call is a no-op here. But for edge
-        //    cases where [DONE] arrives without a preceding finish_reason chunk,
-        //    we need message_delta fired first.
-        self.close_open_blocks(&mut events);
-
-        // 3. message_stop — always last (mirrors 9Router)
-        if !self.message_stop_sent {
-            events.push(SseEvent::MessageStop);
-            self.message_stop_sent = true;
-        }
-
-        events
-    }
-
-    /// Finalize the stream — close everything and emit final events.
+    /// Finalize the stream — only used when upstream closes without [DONE].
+    /// In normal (9Router-aligned) flow, message_stop is already emitted inside
+    /// feed_chunk() at finish_reason time. This is purely an EOF safety net.
     pub fn finalize(&mut self, upstream_fatal: bool) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
         if !upstream_fatal && self.data_received {
-            // Close open blocks
+            // Close any still-open blocks
             self.close_open_blocks(&mut events);
 
             // Emit message_delta if not sent
-            if !self.message_delta_sent {
+            if !self.message_delta_sent && self.upstream_finish_reason.is_some() {
                 self.emit_message_delta(&mut events);
             }
 
@@ -694,11 +671,6 @@ impl SseTranslator {
             cached_tokens: self.cached_tokens,
         });
         self.message_delta_sent = true;
-        // NOTE: message_stop is NOT emitted here. It must always be the very
-        // last event — only handle_done() / finalize() own that responsibility.
-        // This mirrors 9Router's approach where message_stop is emitted
-        // directly in the finish_reason handler, not in a utility method that
-        // could be called from multiple paths.
     }
 
     fn map_stop_reason(&self) -> String {
@@ -961,14 +933,50 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_done() {
+    fn test_finish_reason_emits_message_stop() {
+        // 9Router-aligned: finish_reason in feed_chunk emits message_delta +
+        // message_stop in one shot, even without usage data (9Router uses
+        // `state.usage || { input_tokens: 0, output_tokens: 0 }`).
         let mut translator = SseTranslator::new(HashMap::new(), String::new());
-        translator.data_received = true;
-        translator.message_started = true;
-        translator.upstream_finish_reason = Some("stop".to_string());
 
-        let events = translator.handle_done();
-        assert!(!events.is_empty());
+        // First chunk: establish message_start
+        let _first = translator.feed_chunk(&OpenAIStreamChunk {
+            id: Some("test".to_string()),
+            model: Some("test".to_string()),
+            choices: vec![crate::models::openai::OpenAIChoice {
+                delta: crate::models::openai::OpenAIDelta {
+                    content: Some("hello".to_string()),
+                    reasoning_content: None,
+                    reasoning: None,
+                    tool_calls: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        });
+        assert!(translator.message_started);
+
+        // Second chunk: finish_reason — should emit message_delta + message_stop
+        // even though usage is None (matches 9Router)
+        let second = translator.feed_chunk(&OpenAIStreamChunk {
+            id: None,
+            model: None,
+            choices: vec![crate::models::openai::OpenAIChoice {
+                delta: crate::models::openai::OpenAIDelta {
+                    content: Some("done".to_string()),
+                    reasoning_content: None,
+                    reasoning: None,
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: None,
+        });
+
+        let has_stop = second.iter().any(|e| matches!(e, SseEvent::MessageStop));
+        let has_delta = second.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. }));
+        assert!(has_stop, "message_stop should be emitted at finish_reason (9Router-aligned)");
+        assert!(has_delta, "message_delta should be emitted at finish_reason (9Router-aligned)");
         assert!(translator.message_stop_sent);
     }
 
