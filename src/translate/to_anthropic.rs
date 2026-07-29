@@ -26,6 +26,24 @@ fn sanitize_tool_id(id: &str) -> String {
     }
 }
 
+/// Extract reasoning text from a delta, supporting multiple vendor field names.
+/// Mirrors 9Router's extractReasoningText:
+///   - reasoning_content (DeepSeek, GLM, Qwen, Kimi, Step, Hunyuan)
+///   - reasoning (some compat layers)
+fn extract_reasoning_text(delta: &crate::models::openai::OpenAIDelta) -> Option<String> {
+    if let Some(ref text) = delta.reasoning_content {
+        if !text.is_empty() {
+            return Some(text.clone());
+        }
+    }
+    if let Some(ref text) = delta.reasoning {
+        if !text.is_empty() {
+            return Some(text.clone());
+        }
+    }
+    None
+}
+
 /// Build a tool name map from the original Anthropic request tools.
 /// Mirrors CLIProxyAPI's util.ToolNameMapFromClaudeRequest.
 pub fn build_tools_list(tools: &Option<Vec<crate::models::anthropic::AnthropicTool>>) -> HashMap<String, String> {
@@ -290,6 +308,17 @@ impl SseTranslator {
                 if let Some(c) = details.cached_tokens {
                     cached = c;
                 }
+                // Also subtract cache_creation_tokens from prompt_tokens
+                // (mirrors 9Router's approach for accurate cache accounting)
+                if let Some(cc) = details.cache_creation_tokens {
+                    if cc > 0 {
+                        if pt >= cc {
+                            pt -= cc;
+                        } else {
+                            pt = 0;
+                        }
+                    }
+                }
             }
 
             // Subtract cached tokens from input_tokens (mirrors CLIProxyAPI)
@@ -348,9 +377,13 @@ impl SseTranslator {
             self.message_started = true;
         }
 
-        // Handle reasoning content delta (thinking blocks)
-        if let Some(ref reasoning) = delta.reasoning_content {
-            if !reasoning.is_empty() {
+        // Handle reasoning content delta (thinking blocks).
+        // Supports multiple vendor shapes for broader upstream compatibility
+        // (mirrors 9Router's extractReasoningText):
+        //   - reasoning_content (DeepSeek, GLM, Qwen, Kimi)
+        //   - reasoning (some compat layers)
+        if let Some(reasoning_text) = extract_reasoning_text(delta) {
+            if !reasoning_text.is_empty() {
                 self.stop_text_block(&mut events);
                 if !self.thinking_started {
                     if self.thinking_block_index == -1 {
@@ -367,7 +400,7 @@ impl SseTranslator {
                 }
                 events.push(SseEvent::ContentBlockDelta {
                     index: self.thinking_block_index as u32,
-                    delta: ContentDeltaType::ThinkingDelta(reasoning.clone()),
+                    delta: ContentDeltaType::ThinkingDelta(reasoning_text),
                 });
             }
         }

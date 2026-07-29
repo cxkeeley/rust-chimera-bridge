@@ -6,7 +6,7 @@ use crate::persona::EXPERT_PERSONA;
 ///
 /// When `enabled` is true, tries to load from `file_path`. If the file doesn't
 /// exist or can't be read, falls back to the embedded persona with a warning.
-/// When `enabled` is false, returns the embedded persona directly (no file I/O).
+/// When `enabled` is false, returns None (no persona injected).
 pub fn load_persona(file_path: &str, enabled: bool) -> Option<String> {
     if enabled {
         let path = Path::new(file_path);
@@ -32,8 +32,8 @@ pub fn load_persona(file_path: &str, enabled: bool) -> Option<String> {
             Some(EXPERT_PERSONA.to_string())
         }
     } else {
-        // File loading disabled — use embedded persona directly
-        tracing::info!("Using embedded EXPERT_PERSONA ({} chars)", EXPERT_PERSONA.len());
-        Some(EXPERT_PERSONA.to_string())
+        // Persona disabled — no injection
+        tracing::info!("Persona disabled — no system prompt injection");
+        None
     }
 }

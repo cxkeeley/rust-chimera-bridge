@@ -28,7 +28,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     tracing::info!(
-        "Chimera Bridge (Rust) starting — model: {}, upstream: {}",
+        "Chimera Bridge (Rust) v{} starting — model: {}, upstream: {}",
+        env!("CARGO_PKG_VERSION"),
         config.upstream.model,
         config.upstream.target_url,
     );
@@ -39,14 +40,35 @@ async fn main() -> anyhow::Result<()> {
         config.persona.load,
     );
 
-    // ── Create and start server ──────────────────────────────────────────
+    // ── Create and start server with graceful shutdown ───────────────────
     let app = server::create_app(config.clone(), persona);
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
     tracing::info!("Listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
 
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    tracing::info!("Server shut down gracefully");
     Ok(())
+}
+
+/// Wait for SIGINT (Ctrl+C) or SIGTERM (Docker stop) to trigger graceful shutdown.
+/// In-flight streaming requests are allowed to complete before the server exits.
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("Failed to register SIGTERM handler");
+
+    tokio::select! {
+        _ = ctrl_c => {
+            tracing::info!("SIGINT received — shutting down gracefully");
+        }
+        _ = term.recv() => {
+            tracing::info!("SIGTERM received — shutting down gracefully");
+        }
+    }
 }

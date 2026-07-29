@@ -134,4 +134,6 @@ pub struct OpenAIUsage {
 pub struct PromptTokensDetails {
     #[serde(default)]
     pub cached_tokens: Option<u32>,
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u32>,
 }

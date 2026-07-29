@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use axum::{
-    extract::State,
+    extract::{Request, State},
     http::{StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
@@ -226,16 +227,17 @@ async fn handle_nonstreaming_response(
                     }
                     state.circuit_breaker.record_failure().await;
                     let error_text = resp.text().await.unwrap_or_default();
+                    let classified = classify_upstream_error(status, &error_text);
                     tracing::error!(
-                        "[handler] Upstream error: status={}, body={}",
-                        status, error_text,
+                        "[handler] Upstream error: status={}, code={}, body={}",
+                        status, classified.code, error_text,
                     );
                     return (
-                        StatusCode::BAD_GATEWAY,
+                        classified.status,
                         Json(serde_json::json!({
                             "error": {
-                                "message": format!("Upstream error: {}", status),
-                                "code": "upstream_error"
+                                "message": classified.message,
+                                "code": classified.code
                             }
                         })),
                     ).into_response();
@@ -305,6 +307,7 @@ pub async fn root_handler(State(state): State<AppState>) -> Json<Value> {
     Json(serde_json::json!({
         "status": "online",
         "bridge": "chimera-rust",
+        "version": env!("CARGO_PKG_VERSION"),
         "model": state.config.upstream.model,
     }))
 }
@@ -416,7 +419,8 @@ async fn start_proxy_stream(
                         }
                         circuit_breaker.record_failure().await;
                         let error_text = response.text().await.unwrap_or_default();
-                        return Err(format!("Upstream error: status={}, body={}", status, error_text));
+                        let classified = classify_upstream_error(status, &error_text);
+                        return Err(format!("{}: {} (code: {})", classified.message, classified.code, classified.status.as_u16()));
                     }
                     circuit_breaker.record_success().await;
                     break 'retry response;
@@ -434,7 +438,7 @@ async fn start_proxy_stream(
                     }
                     circuit_breaker.record_failure().await;
                     return Err(format!(
-                        "Upstream request failed after {} attempts: {}",
+                        "Upstream unreachable after {} attempts: {}",
                         max_attempts, last_error.as_ref().unwrap(),
                     ));
                 }
@@ -527,4 +531,103 @@ fn finalize_with_error(message: &str) -> Vec<SseEvent> {
     vec![SseEvent::Error {
         message: message.to_string(),
     }]
+}
+
+// ── Logging Middleware ──────────────────────────────────────────────────────────
+
+/// Axum middleware that logs every request with method, URI, status, and duration.
+pub async fn logging_middleware(
+    req: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+
+    let response = next.run(req).await;
+    let duration = start.elapsed();
+    let status = response.status();
+
+    tracing::info!(
+        "[access] {} {} -> {} ({:?})",
+        method,
+        uri,
+        status,
+        duration,
+    );
+
+    response
+}
+
+// ── Upstream Error Classification ──────────────────────────────────────────────
+
+/// Classified upstream error with a specific error code for the client.
+#[derive(Debug, Clone)]
+pub struct UpstreamError {
+    pub status: StatusCode,
+    pub message: String,
+    pub code: String,
+}
+
+/// Classify an upstream HTTP response status into a structured error.
+/// Instead of returning a generic 502 for everything, we map the status
+/// to the most appropriate HTTP code and error message so the client
+/// (Claude Code) can surface actionable feedback.
+pub fn classify_upstream_error(status: reqwest::StatusCode, body: &str) -> UpstreamError {
+    match status.as_u16() {
+        400 => UpstreamError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("Upstream returned 400 Bad Request: {}", truncate_error_body(body)),
+            code: "invalid_request_error".to_string(),
+        },
+        401 | 403 => UpstreamError {
+            status: StatusCode::UNAUTHORIZED,
+            message: format!("Upstream returned {} — check API key / authentication", status),
+            code: "authentication_error".to_string(),
+        },
+        404 => UpstreamError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("Upstream returned 404 — model or endpoint not found: {}", truncate_error_body(body)),
+            code: "not_found".to_string(),
+        },
+        413 => UpstreamError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: "Request too large for upstream".to_string(),
+            code: "payload_too_large".to_string(),
+        },
+        429 => UpstreamError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: format!("Upstream rate limited: {}", truncate_error_body(body)),
+            code: "rate_limit_exceeded".to_string(),
+        },
+        422 => UpstreamError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: format!("Upstream rejected request: {}", truncate_error_body(body)),
+            code: "invalid_request_error".to_string(),
+        },
+        500 | 502 | 503 | 504 => UpstreamError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("Upstream error ({}): {}", status, truncate_error_body(body)),
+            code: "upstream_error".to_string(),
+        },
+        _ => UpstreamError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("Unexpected upstream response ({}): {}", status, truncate_error_body(body)),
+            code: "upstream_error".to_string(),
+        },
+    }
+}
+
+/// Truncate an upstream error body to a reasonable length and sanitize it.
+fn truncate_error_body(body: &str) -> String {
+    let sanitized: String = body
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ' || c == '\n')
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.len() > 200 {
+        format!("{}… ({} chars)", &trimmed[..200], trimmed.len())
+    } else {
+        trimmed.to_string()
+    }
 }
