@@ -35,8 +35,11 @@ pub struct OpenAIRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenAIMessage {
     pub role: String,
-    /// Always serialize content — BytePlus requires the field even when null.
-    pub content: Option<String>,
+    /// Message content. Can be a plain string for text-only or an array of
+    /// content parts (text + image_url) for multimodal — mirrors 9Router's
+    /// OPENAI_BLOCK format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenAIToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]

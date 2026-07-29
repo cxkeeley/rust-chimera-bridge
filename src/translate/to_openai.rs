@@ -119,7 +119,7 @@ pub fn translate_request(
     if !combined_sys.is_empty() {
         messages.insert(0, OpenAIMessage {
             role: "system".to_string(),
-            content: Some(combined_sys),
+            content: Some(serde_json::Value::String(combined_sys)),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -132,7 +132,7 @@ pub fn translate_request(
         let reminder = format!("<system-reminder>\n{}\n</system-reminder>", system_extra);
         messages.push(OpenAIMessage {
             role: "user".to_string(),
-            content: Some(reminder),
+            content: Some(serde_json::Value::String(reminder)),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -324,7 +324,7 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
         ContentBlock::String(text) => {
             OpenAIMessage {
                 role: msg.role.clone(),
-                content: if text.is_empty() { None } else { Some(text.clone()) },
+                content: if text.is_empty() { None } else { Some(serde_json::Value::String(text.clone())) },
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -345,7 +345,7 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
                     .collect();
                 OpenAIMessage {
                     role: msg.role.clone(),
-                    content: if text.is_empty() { None } else { Some(text) },
+                    content: if text.is_empty() { None } else { Some(serde_json::Value::String(text)) },
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -359,7 +359,9 @@ fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
 /// Mirrors CLIProxyAPI's handling: thinking blocks with valid signatures → reasoning_content,
 /// tool_use → tool_calls, text/image → content array.
 fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
-    let mut text_parts: Vec<String> = Vec::new();
+    let mut has_multimodal = false;
+    let mut content_parts: Vec<serde_json::Value> = Vec::new();
+    let mut text_only_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
     let mut reasoning_parts: Vec<String> = Vec::new();
 
@@ -367,10 +369,12 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         match block {
             ContentBlockItem::Text { text } => {
                 if !text.is_empty() {
-                    text_parts.push(text.clone());
+                    text_only_parts.push(text.clone());
+                    content_parts.push(serde_json::json!({"type": "text", "text": text}));
                 }
             }
             ContentBlockItem::Image { source } => {
+                has_multimodal = true;
                 let image_url = if source.source_type == "base64" {
                     let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
@@ -379,7 +383,10 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     source.url.as_deref().unwrap_or("").to_string()
                 };
                 if !image_url.is_empty() {
-                    text_parts.push(format!("[Image: {}]", image_url));
+                    content_parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": image_url}
+                    }));
                 }
             }
             ContentBlockItem::ToolUse { id, name, input } => {
@@ -409,10 +416,18 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         None
     };
 
-    let content = if text_parts.is_empty() {
-        if has_tool_calls { Some(String::new()) } else { None }
+    let content = if has_multimodal {
+        if content_parts.is_empty() {
+            if has_tool_calls { Some(serde_json::Value::String(String::new())) } else { None }
+        } else {
+            Some(serde_json::Value::Array(content_parts))
+        }
     } else {
-        Some(text_parts.join(""))
+        if text_only_parts.is_empty() {
+            if has_tool_calls { Some(serde_json::Value::String(String::new())) } else { None }
+        } else {
+            Some(serde_json::Value::String(text_only_parts.join("")))
+        }
     };
 
     OpenAIMessage {
@@ -425,17 +440,23 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
 }
 
 /// Translate user message blocks (text + image + document + tool_result → user + tool messages).
+/// Mirrors 9Router's claude-to-openai.js handling: images become proper
+/// OpenAI image_url parts, not text-wrapped `[Image: ...]` placeholders.
 fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
-    let mut text_parts: Vec<String> = Vec::new();
+    let mut has_multimodal = false;
+    let mut content_parts: Vec<serde_json::Value> = Vec::new();
+    let mut text_only_parts: Vec<String> = Vec::new();
 
     for block in blocks {
         match block {
             ContentBlockItem::Text { text } => {
                 if !text.is_empty() {
-                    text_parts.push(text.clone());
+                    text_only_parts.push(text.clone());
+                    content_parts.push(serde_json::json!({"type": "text", "text": text}));
                 }
             }
             ContentBlockItem::Image { source } => {
+                has_multimodal = true;
                 let image_url = if source.source_type == "base64" {
                     let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
@@ -444,10 +465,14 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     source.url.as_deref().unwrap_or("").to_string()
                 };
                 if !image_url.is_empty() {
-                    text_parts.push(format!("[Image: {}]", image_url));
+                    content_parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": image_url}
+                    }));
                 }
             }
             ContentBlockItem::Document { source } => {
+                has_multimodal = true;
                 let doc_url = if source.source_type == "base64" {
                     let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
@@ -456,14 +481,17 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     source.url.as_deref().unwrap_or("").to_string()
                 };
                 if !doc_url.is_empty() {
-                    text_parts.push(format!("[Document: {}]", doc_url));
+                    content_parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": doc_url}
+                    }));
                 }
             }
             ContentBlockItem::ToolResult { tool_use_id, content } => {
                 let result_text = extract_tool_result_text(content);
                 return OpenAIMessage {
                     role: "tool".to_string(),
-                    content: Some(result_text),
+                    content: Some(serde_json::Value::String(result_text)),
                     tool_calls: None,
                     tool_call_id: Some(tool_use_id.clone()),
                     reasoning_content: None,
@@ -473,10 +501,14 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
         }
     }
 
-    let content = if text_parts.is_empty() {
+    let content = if content_parts.is_empty() {
         None
+    } else if has_multimodal {
+        // Array of content parts (text + image_url) — mirrors 9Router
+        Some(serde_json::Value::Array(content_parts))
     } else {
-        Some(text_parts.join("\n"))
+        // Plain string for text-only — matches existing behavior
+        Some(serde_json::Value::String(text_only_parts.join("\n")))
     };
 
     OpenAIMessage {
