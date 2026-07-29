@@ -526,19 +526,26 @@ impl SseTranslator {
     }
 
     /// Handle the [DONE] marker — close all open blocks and emit final events.
-    /// Mirrors CLIProxyAPI's convertOpenAIDoneToAnthropic.
+    /// Mirrors 9Router's approach: message_stop is always the very last event,
+    /// emitted only here and in finalize(), never inside emit_message_delta().
     pub fn handle_done(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
 
-        // Close all open content blocks
-        self.close_open_blocks(&mut events);
-
-        // If we haven't sent message_delta yet, send it now
+        // 1. Send message_delta first if needed (this carries stop_reason + usage)
         if self.upstream_finish_reason.is_some() && !self.message_delta_sent {
             self.emit_message_delta(&mut events);
         }
 
-        // Emit message_stop
+        // 2. Close all open content blocks (text, thinking, tool calls).
+        //    This runs AFTER message_delta because close_open_blocks may emit
+        //    InputJsonDelta deltas — those must arrive before message_stop.
+        //    In normal flow message_delta was already sent by feed_chunk() when
+        //    finish_reason arrived, so this call is a no-op here. But for edge
+        //    cases where [DONE] arrives without a preceding finish_reason chunk,
+        //    we need message_delta fired first.
+        self.close_open_blocks(&mut events);
+
+        // 3. message_stop — always last (mirrors 9Router)
         if !self.message_stop_sent {
             events.push(SseEvent::MessageStop);
             self.message_stop_sent = true;
@@ -687,12 +694,11 @@ impl SseTranslator {
             cached_tokens: self.cached_tokens,
         });
         self.message_delta_sent = true;
-
-        // Emit message_stop after message_delta
-        if !self.message_stop_sent {
-            events.push(SseEvent::MessageStop);
-            self.message_stop_sent = true;
-        }
+        // NOTE: message_stop is NOT emitted here. It must always be the very
+        // last event — only handle_done() / finalize() own that responsibility.
+        // This mirrors 9Router's approach where message_stop is emitted
+        // directly in the finish_reason handler, not in a utility method that
+        // could be called from multiple paths.
     }
 
     fn map_stop_reason(&self) -> String {

@@ -475,26 +475,13 @@ async fn start_proxy_stream(
                     }
                 }
 
-                // Also try to parse raw JSON lines that don't have the data: prefix
-                // (some upstreams send malformed SSE without the data: prefix)
-                if lines.is_empty() {
-                    let chunk_str = String::from_utf8_lossy(&chunk);
-                    for line in chunk_str.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") || trimmed.starts_with("id:") || trimmed.starts_with("retry:") {
-                            continue;
-                        }
-                        if trimmed == "[DONE]" {
-                            let done_events = translator.handle_done();
-                            send_events(&tx, &done_events)?;
-                            return Ok(());
-                        }
-                        if let Ok(chunk_data) = serde_json::from_str::<OpenAIStreamChunk>(trimmed) {
-                            let events = translator.feed_chunk(&chunk_data);
-                            send_events(&tx, &events)?;
-                        }
-                    }
-                }
+                // NOTE: The SseParser handles all data: prefixed lines correctly.
+                // A secondary raw-JSON parse path was removed here because it caused
+                // duplicate event processing — when chunk boundaries split SSE data
+                // across TCP packets, the raw bytes (still containing "data: " prefix)
+                // sometimes accidentally parsed as valid JSON, double-feeding the
+                // translator and causing repeated responses.
+                // 9Router handles this without a fallback path — one parser, one path.
             }
             Err(e) => {
                 tracing::error!("[handler] Stream read error: {:?}", e);
