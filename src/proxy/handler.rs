@@ -480,6 +480,12 @@ async fn start_proxy_stream(
                         && (status.as_u16() == 502 || status.as_u16() == 503 || status.as_u16() == 504)
                         && attempt < stream_cfg.retry_max - 1
                     {
+                        // Check if client disconnected before retrying
+                        if tx.is_closed() {
+                            tracing::warn!("[stream] Client disconnected — aborting retry");
+                            return;
+                        }
+
                         let delay = compute_backoff(attempt, stream_cfg.retry_base_delay);
                         tracing::warn!(
                             "[stream] Upstream {} error, retrying in {:?} (attempt {}/{})",
@@ -572,6 +578,12 @@ async fn start_proxy_stream(
             Err(e) => {
                 circuit_breaker.record_failure().await;
                 if is_retryable_error(&e) && attempt < stream_cfg.retry_max - 1 {
+                    // Check if client disconnected before retrying
+                    if tx.is_closed() {
+                        tracing::warn!("[stream] Client disconnected — aborting retry");
+                        return;
+                    }
+
                     let delay = compute_backoff(attempt, stream_cfg.retry_base_delay);
                     tracing::warn!("Connection error ({}), retrying in {:?}...", e, delay);
                     sleep(delay).await;
