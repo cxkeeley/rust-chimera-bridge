@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::{
-    extract::State,
+    extract::{connect_info::ConnectInfo, Request, State},
     http::{StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
 use futures::FutureExt;
+use rand::Rng;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
@@ -625,4 +627,78 @@ fn is_retryable_error(err: &reqwest::Error) -> bool {
         return status.as_u16() == 502 || status.as_u16() == 503 || status.as_u16() == 504;
     }
     false
+}
+
+// ── CLIProxyAPI-format Access Log Middleware ──────────────────────────────────
+
+/// Generate an 8-char hex request ID (mirrors CLIProxyAPI's GenerateRequestID).
+fn generate_request_id() -> String {
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 4] = rng.gen();
+    hex::encode(bytes)
+}
+
+/// Axum middleware that logs every request in CLIProxyAPI format:
+/// [2026-07-30 07:23:04] [a1b2c3d4] [info ] 200 |         656ms |      172.20.0.1 | POST    "/v1/messages"
+pub async fn logging_middleware(
+    req: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let req_id = generate_request_id();
+
+    // Get client IP from x-forwarded-for or connection remote addr
+    let client_ip = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0.ip().to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let response = next.run(req).await;
+    let duration = start.elapsed();
+    let status = response.status();
+
+    // Format latency like CLIProxyAPI: truncate to ms (or s if > 1min)
+    let latency = if duration > Duration::from_secs(60) {
+        format!("{:>13}s", duration.as_secs())
+    } else {
+        format!("{:>13}ms", duration.as_millis())
+    };
+
+    // Determine log level based on status code
+    let level = if status.is_server_error() {
+        "error"
+    } else if status.is_client_error() {
+        "warn"
+    } else {
+        "info"
+    };
+
+    // Format timestamp like CLIProxyAPI: "2006-01-02 15:04:05"
+    let now = chrono::Local::now();
+    let timestamp = now.format("%Y-%m-%d %H:%M:%S");
+
+    // Use eprintln! to avoid JSON formatting from tracing_subscriber
+    eprintln!(
+        "[{}] [{}] [{}] {:3} | {} | {:>15} | {:<7} \"{}\"",
+        timestamp,
+        req_id,
+        level,
+        status.as_u16(),
+        latency,
+        client_ip,
+        method,
+        uri.path(),
+    );
+
+    response
 }

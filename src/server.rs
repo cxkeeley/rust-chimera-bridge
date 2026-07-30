@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use axum::{
+    middleware,
     routing::{get, post},
     Router,
 };
@@ -51,7 +52,8 @@ pub fn create_app(config: Arc<Config>, persona: Option<String>) -> Router {
         .route("/v1/status", get(handler::status_handler))
         .route("/metrics", get(handler::metrics_handler))
         .route("/v1/messages", post(handler::proxy_handler))
-        // Middleware
+        // Middleware — logging first, then CORS, then body limit
+        .layer(middleware::from_fn(handler::logging_middleware))
         .layer(CorsLayer::permissive())
         .layer(RequestBodyLimitLayer::new(
             state.config.server.max_payload_size,
