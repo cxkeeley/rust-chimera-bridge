@@ -36,7 +36,9 @@ impl RateLimiter {
         let now = Instant::now();
 
         // Remove expired entries
-        inner.requests.retain(|t| now.duration_since(*t).as_secs_f64() < self.window_secs);
+        inner
+            .requests
+            .retain(|t| now.duration_since(*t).as_secs_f64() < self.window_secs);
 
         if inner.requests.len() >= self.max_requests as usize {
             return false;

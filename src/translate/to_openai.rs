@@ -5,8 +5,7 @@ use crate::models::anthropic::{
     AnthropicMessage, AnthropicRequest, AnthropicTool, ContentBlock, ContentBlockItem, SystemBlock,
 };
 use crate::models::openai::{
-    OpenAIFunctionCall, OpenAIMessage, OpenAIRequest, OpenAITool, OpenAIToolCall,
-    OpenAIFunctionDef,
+    OpenAIFunctionCall, OpenAIFunctionDef, OpenAIMessage, OpenAIRequest, OpenAITool, OpenAIToolCall,
 };
 
 /// Translate an Anthropic request to an OpenAI-compatible request.
@@ -22,12 +21,18 @@ pub fn translate_request(
 ) -> OpenAIRequest {
     // ── Step 1: Extract system prompt ────────────────────────────────────
     let sys_p = extract_system_prompt(&anthropic.system);
-    tracing::debug!(sys_p_len = sys_p.len(), "[translate] System prompt extracted");
+    tracing::debug!(
+        sys_p_len = sys_p.len(),
+        "[translate] System prompt extracted"
+    );
 
     // ── Step 2: Translate messages ──────────────────────────────────────
     let mut messages: Vec<OpenAIMessage> = Vec::new();
     let mut system_extra = String::new();
-    tracing::debug!(msg_count = anthropic.messages.len(), "[translate] Translating messages");
+    tracing::debug!(
+        msg_count = anthropic.messages.len(),
+        "[translate] Translating messages"
+    );
 
     for (i, msg) in anthropic.messages.iter().enumerate() {
         if msg.role == "system" {
@@ -39,7 +44,10 @@ pub fn translate_request(
                 }
                 system_extra.push_str(&text);
             }
-            tracing::debug!(idx = i, "[translate] Inline system message merged into system prompt");
+            tracing::debug!(
+                idx = i,
+                "[translate] Inline system message merged into system prompt"
+            );
             continue;
         }
         let translated = translate_message(msg);
@@ -58,38 +66,49 @@ pub fn translate_request(
         combined_sys.push_str(persona_text);
     }
     if !sys_p.is_empty() {
-        if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
+        if !combined_sys.is_empty() {
+            combined_sys.push_str("\n\n");
+        }
         combined_sys.push_str(&sys_p);
     }
     if !system_extra.is_empty() {
-        if !combined_sys.is_empty() { combined_sys.push_str("\n\n"); }
+        if !combined_sys.is_empty() {
+            combined_sys.push_str("\n\n");
+        }
         combined_sys.push_str(&system_extra);
     }
 
     if !combined_sys.is_empty() {
-        messages.insert(0, OpenAIMessage {
-            role: "system".to_string(),
-            content: Some(combined_sys),
-            tool_calls: None,
-            tool_call_id: None,
-        });
+        messages.insert(
+            0,
+            OpenAIMessage {
+                role: "system".to_string(),
+                content: Some(combined_sys),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        );
     }
 
     // Merge consecutive same-role messages
     let pre_merge = messages.len();
     messages = merge_messages(messages);
-    tracing::debug!(before = pre_merge, after = messages.len(), "[translate] Messages merged");
+    tracing::debug!(
+        before = pre_merge,
+        after = messages.len(),
+        "[translate] Messages merged"
+    );
 
     // ── Step 4: Convert tools ───────────────────────────────────────────
     let mut tools: Option<Vec<OpenAITool>> = None;
     let mut tool_choice: Option<Value> = None;
 
     if let Some(anthropic_tools) = &anthropic.tools {
-        tracing::debug!(count = anthropic_tools.len(), "[translate] Converting tool schemas");
-        let converted: Vec<OpenAITool> = anthropic_tools
-            .iter()
-            .map(convert_tool_schema)
-            .collect();
+        tracing::debug!(
+            count = anthropic_tools.len(),
+            "[translate] Converting tool schemas"
+        );
+        let converted: Vec<OpenAITool> = anthropic_tools.iter().map(convert_tool_schema).collect();
         if !converted.is_empty() {
             tools = Some(converted);
         }
@@ -137,7 +156,10 @@ pub fn translate_request(
     // Map Anthropic-specific fields
     if let Some(user_id) = &anthropic.user_id {
         if user_id.len() <= 256 {
-            let sanitized: String = user_id.chars().filter(|&c| c.is_ascii_graphic() || c == ' ').collect();
+            let sanitized: String = user_id
+                .chars()
+                .filter(|&c| c.is_ascii_graphic() || c == ' ')
+                .collect();
             if !sanitized.is_empty() {
                 tracing::debug!(user = %sanitized, "[translate] Mapped user_id → user");
                 req.user = Some(sanitized);
@@ -179,7 +201,9 @@ pub fn translate_request(
                     }
                 } else {
                     // Default to "high" for adaptive thinking without explicit effort
-                    tracing::debug!("[translate] Adaptive thinking without effort — defaulting to high");
+                    tracing::debug!(
+                        "[translate] Adaptive thinking without effort — defaulting to high"
+                    );
                     req.reasoning_effort = Some("high".to_string());
                 }
             }
@@ -228,7 +252,14 @@ fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
             // Log block summary for diagnostics
             let summary: Vec<String> = blocks
                 .iter()
-                .map(|b| format!("{}({}b,cc={})", b.block_type, b.text.len(), b.cache_control.is_some()))
+                .map(|b| {
+                    format!(
+                        "{}({}b,cc={})",
+                        b.block_type,
+                        b.text.len(),
+                        b.cache_control.is_some()
+                    )
+                })
                 .collect();
             tracing::debug!(blocks = ?summary, "[translate] System prompt blocks");
 
@@ -248,7 +279,11 @@ fn extract_system_prompt(system: &Option<SystemBlock>) -> String {
 fn extract_message_text(msg: &AnthropicMessage) -> Option<String> {
     match &msg.content {
         ContentBlock::String(s) => {
-            if s.is_empty() { None } else { Some(s.clone()) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
         }
         ContentBlock::Blocks(blocks) => {
             let text: String = blocks
@@ -259,7 +294,11 @@ fn extract_message_text(msg: &AnthropicMessage) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if text.is_empty() { None } else { Some(text) }
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
         }
     }
 }
@@ -267,14 +306,16 @@ fn extract_message_text(msg: &AnthropicMessage) -> Option<String> {
 /// Translate a single Anthropic message to OpenAI format.
 fn translate_message(msg: &AnthropicMessage) -> OpenAIMessage {
     match &msg.content {
-        ContentBlock::String(text) => {
-            OpenAIMessage {
-                role: msg.role.clone(),
-                content: if text.is_empty() { None } else { Some(text.clone()) },
-                tool_calls: None,
-                tool_call_id: None,
-            }
-        }
+        ContentBlock::String(text) => OpenAIMessage {
+            role: msg.role.clone(),
+            content: if text.is_empty() {
+                None
+            } else {
+                Some(text.clone())
+            },
+            tool_calls: None,
+            tool_call_id: None,
+        },
         ContentBlock::Blocks(blocks) => {
             if msg.role == "assistant" {
                 translate_assistant_blocks(blocks)
@@ -313,7 +354,10 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
             }
             ContentBlockItem::Image { source } => {
                 let image_url = if source.source_type == "base64" {
-                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let media_type = source
+                        .media_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
                     format!("data:{};base64,{}", media_type, data)
                 } else {
@@ -329,7 +373,8 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     call_type: "function".to_string(),
                     function: OpenAIFunctionCall {
                         name: name.clone(),
-                        arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string()),
+                        arguments: serde_json::to_string(input)
+                            .unwrap_or_else(|_| "{}".to_string()),
                     },
                 });
             }
@@ -341,7 +386,11 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     let has_tool_calls = !tool_calls.is_empty();
     let content = if text_parts.is_empty() {
         // BytePlus requires content field — send empty string if we have tool_calls
-        if has_tool_calls { Some(String::new()) } else { None }
+        if has_tool_calls {
+            Some(String::new())
+        } else {
+            None
+        }
     } else {
         Some(text_parts.join(""))
     };
@@ -349,7 +398,11 @@ fn translate_assistant_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
     OpenAIMessage {
         role: "assistant".to_string(),
         content,
-        tool_calls: if has_tool_calls { Some(tool_calls) } else { None },
+        tool_calls: if has_tool_calls {
+            Some(tool_calls)
+        } else {
+            None
+        },
         tool_call_id: None,
     }
 }
@@ -370,7 +423,10 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                 _has_media = true;
                 // Convert Anthropic image to OpenAI image_url format
                 let image_url = if source.source_type == "base64" {
-                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let media_type = source
+                        .media_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
                     format!("data:{};base64,{}", media_type, data)
                 } else {
@@ -384,7 +440,10 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                 _has_media = true;
                 // Convert Anthropic document to inline text representation
                 let doc_url = if source.source_type == "base64" {
-                    let media_type = source.media_type.as_deref().unwrap_or("application/octet-stream");
+                    let media_type = source
+                        .media_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream");
                     let data = source.data.as_deref().unwrap_or("");
                     format!("data:{};base64,{}", media_type, data)
                 } else {
@@ -394,7 +453,10 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
                     text_parts.push(format!("[Document: {}]", doc_url));
                 }
             }
-            ContentBlockItem::ToolResult { tool_use_id, content } => {
+            ContentBlockItem::ToolResult {
+                tool_use_id,
+                content,
+            } => {
                 let result_text = extract_tool_result_text(content);
                 return OpenAIMessage {
                     role: "tool".to_string(),
@@ -425,16 +487,14 @@ fn translate_user_blocks(blocks: &[ContentBlockItem]) -> OpenAIMessage {
 fn extract_tool_result_text(content: &ContentBlock) -> String {
     match content {
         ContentBlock::String(s) => s.clone(),
-        ContentBlock::Blocks(blocks) => {
-            blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlockItem::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
+        ContentBlock::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlockItem::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 

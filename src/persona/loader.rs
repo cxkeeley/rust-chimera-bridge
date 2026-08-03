@@ -15,25 +15,42 @@ pub fn load_persona(file_path: &str, enabled: bool) -> Option<String> {
                 Ok(content) => {
                     let trimmed = content.trim().to_string();
                     if trimmed.is_empty() {
-                        tracing::warn!("Persona file is empty: {} — falling back to embedded persona", file_path);
+                        tracing::warn!(
+                            "Persona file is empty: {} — falling back to embedded persona",
+                            file_path
+                        );
                         Some(EXPERT_PERSONA.to_string())
                     } else {
-                        tracing::info!("Loaded persona from {} ({} chars)", file_path, trimmed.len());
+                        tracing::info!(
+                            "Loaded persona from {} ({} chars)",
+                            file_path,
+                            trimmed.len()
+                        );
                         Some(trimmed)
                     }
                 }
                 Err(e) => {
-                    tracing::error!("Failed to read persona file {}: {} — falling back to embedded persona", file_path, e);
+                    tracing::error!(
+                        "Failed to read persona file {}: {} — falling back to embedded persona",
+                        file_path,
+                        e
+                    );
                     Some(EXPERT_PERSONA.to_string())
                 }
             }
         } else {
-            tracing::warn!("Persona file not found: {} — falling back to embedded persona", file_path);
+            tracing::warn!(
+                "Persona file not found: {} — falling back to embedded persona",
+                file_path
+            );
             Some(EXPERT_PERSONA.to_string())
         }
     } else {
         // File loading disabled — use embedded persona directly
-        tracing::info!("Using embedded EXPERT_PERSONA ({} chars)", EXPERT_PERSONA.len());
+        tracing::info!(
+            "Using embedded EXPERT_PERSONA ({} chars)",
+            EXPERT_PERSONA.len()
+        );
         Some(EXPERT_PERSONA.to_string())
     }
 }

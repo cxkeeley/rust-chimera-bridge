@@ -1,21 +1,21 @@
-use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::{
     extract::{connect_info::ConnectInfo, Request, State},
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
 use futures::FutureExt;
+use futures::StreamExt;
 use rand::Rng;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use futures::StreamExt;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -64,7 +64,10 @@ pub async fn proxy_handler(
     // ── Rate limiting check ──────────────────────────────────────────────
     if !state.rate_limiter.is_allowed().await {
         let retry_after = state.rate_limiter.get_retry_after().await;
-        tracing::warn!("[handler] Rate limit exceeded. Retry after: {}s", retry_after);
+        tracing::warn!(
+            "[handler] Rate limit exceeded. Retry after: {}s",
+            retry_after
+        );
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("Retry-After", retry_after.to_string())],
@@ -127,7 +130,9 @@ async fn handle_streaming_response(
             };
             tracing::error!("[stream] PANIC: {}", msg);
             let error_events = vec![
-                SseEvent::Error { message: format!("Internal error: {}", msg) },
+                SseEvent::Error {
+                    message: format!("Internal error: {}", msg),
+                },
                 SseEvent::ContentBlockStop { index: 0 },
                 SseEvent::MessageDelta {
                     stop_reason: "end_turn".to_string(),
@@ -141,8 +146,7 @@ async fn handle_streaming_response(
     });
 
     // ── Return raw SSE response ──────────────────────────────────────────
-    let stream = UnboundedReceiverStream::new(rx)
-        .map(Ok::<String, std::convert::Infallible>);
+    let stream = UnboundedReceiverStream::new(rx).map(Ok::<String, std::convert::Infallible>);
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
@@ -186,7 +190,9 @@ async fn handle_nonstreaming_response(
             };
             tracing::error!("[nonstream] PANIC: {}", msg);
             let error_events = vec![
-                SseEvent::Error { message: format!("Internal error: {}", msg) },
+                SseEvent::Error {
+                    message: format!("Internal error: {}", msg),
+                },
                 SseEvent::ContentBlockStop { index: 0 },
                 SseEvent::MessageDelta {
                     stop_reason: "end_turn".to_string(),
@@ -227,10 +233,20 @@ fn build_nonstream_response(accumulated_sse: &str) -> Value {
                 match event_type {
                     "message_start" => {
                         if let Some(msg) = event.get("message") {
-                            msg_id = msg.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                            model = msg.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            msg_id = msg
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            model = msg
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
                             if let Some(usage) = msg.get("usage") {
-                                input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                input_tokens = usage
+                                    .get("input_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    as u32;
                             }
                         }
                     }
@@ -244,28 +260,48 @@ fn build_nonstream_response(accumulated_sse: &str) -> Value {
                             if let Some(_idx) = event.get("index").and_then(|v| v.as_u64()) {
                                 // Merge delta into the last content block of matching type
                                 if let Some(last_block) = content_blocks.last_mut() {
-                                    if let Some(delta_type) = delta.get("type").and_then(|v| v.as_str()) {
+                                    if let Some(delta_type) =
+                                        delta.get("type").and_then(|v| v.as_str())
+                                    {
                                         match delta_type {
                                             "text_delta" => {
-                                                if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                                                    let existing = last_block.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                                if let Some(text) =
+                                                    delta.get("text").and_then(|v| v.as_str())
+                                                {
+                                                    let existing = last_block
+                                                        .get("text")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("");
                                                     let merged = format!("{}{}", existing, text);
                                                     last_block["text"] = Value::String(merged);
                                                 }
                                             }
                                             "thinking_delta" => {
-                                                if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
-                                                    let existing = last_block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                                                if let Some(text) =
+                                                    delta.get("thinking").and_then(|v| v.as_str())
+                                                {
+                                                    let existing = last_block
+                                                        .get("thinking")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("");
                                                     let merged = format!("{}{}", existing, text);
                                                     last_block["thinking"] = Value::String(merged);
                                                 }
                                             }
                                             "input_json_delta" => {
-                                                if let Some(json) = delta.get("partial_json").and_then(|v| v.as_str()) {
-                                                    let existing = last_block.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                                                if let Some(json) = delta
+                                                    .get("partial_json")
+                                                    .and_then(|v| v.as_str())
+                                                {
+                                                    let existing = last_block
+                                                        .get("input")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("");
                                                     let merged = format!("{}{}", existing, json);
                                                     // Try to parse as JSON
-                                                    if let Ok(parsed) = serde_json::from_str::<Value>(&merged) {
+                                                    if let Ok(parsed) =
+                                                        serde_json::from_str::<Value>(&merged)
+                                                    {
                                                         last_block["input"] = parsed;
                                                     } else {
                                                         last_block["input"] = Value::String(merged);
@@ -281,11 +317,21 @@ fn build_nonstream_response(accumulated_sse: &str) -> Value {
                     }
                     "message_delta" => {
                         if let Some(delta) = event.get("delta") {
-                            stop_reason = delta.get("stop_reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            stop_reason = delta
+                                .get("stop_reason")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
                         }
                         if let Some(usage) = event.get("usage") {
-                            input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(input_tokens as u64) as u32;
-                            output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            input_tokens = usage
+                                .get("input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(input_tokens as u64)
+                                as u32;
+                            output_tokens = usage
+                                .get("output_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
                         }
                     }
                     _ => {}
@@ -370,8 +416,14 @@ pub async fn metrics_handler(State(state): State<AppState>) -> String {
          # HELP bridge_circuit_breaker_state Current state of the circuit breaker\n\
          # TYPE bridge_circuit_breaker_state gauge\n\
          bridge_circuit_breaker_state{{state=\"{:?}\"}} {}\n",
-        state.circuit_breaker.total_requests.load(std::sync::atomic::Ordering::Relaxed),
-        state.circuit_breaker.total_failures.load(std::sync::atomic::Ordering::Relaxed),
+        state
+            .circuit_breaker
+            .total_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        state
+            .circuit_breaker
+            .total_failures
+            .load(std::sync::atomic::Ordering::Relaxed),
         cb_state,
         state_val,
     )
@@ -405,7 +457,8 @@ async fn start_proxy_stream(
 
     tracing::info!(
         "[stream] Starting proxy stream to {} with model {}",
-        stream_cfg.target_url, config.upstream.model
+        stream_cfg.target_url,
+        config.upstream.model
     );
 
     let mut translator = SseTranslator::new(tools_list);
@@ -427,7 +480,8 @@ async fn start_proxy_stream(
         tracing::warn!("[stream] Circuit breaker OPEN — rejecting request");
         let error_events = vec![
             SseEvent::Error {
-                message: "Circuit Breaker OPEN. Upstream service is temporarily unreachable.".to_string(),
+                message: "Circuit Breaker OPEN. Upstream service is temporarily unreachable."
+                    .to_string(),
             },
             SseEvent::ContentBlockStop { index: 0 },
             SseEvent::MessageDelta {
@@ -450,7 +504,10 @@ async fn start_proxy_stream(
         Ok(j) => j,
         Err(e) => {
             tracing::error!("[stream] Failed to serialize request: {}", e);
-            send_events(&tx, &finalize_with_error(&format!("Failed to serialize request: {}", e)));
+            send_events(
+                &tx,
+                &finalize_with_error(&format!("Failed to serialize request: {}", e)),
+            );
             return;
         }
     };
@@ -479,13 +536,18 @@ async fn start_proxy_stream(
                     circuit_breaker.record_failure().await;
 
                     if status.as_u16() >= 500
-                        && (status.as_u16() == 502 || status.as_u16() == 503 || status.as_u16() == 504)
+                        && (status.as_u16() == 502
+                            || status.as_u16() == 503
+                            || status.as_u16() == 504)
                         && attempt < stream_cfg.retry_max - 1
                     {
                         let delay = compute_backoff(attempt, stream_cfg.retry_base_delay);
                         tracing::warn!(
                             "[stream] Upstream {} error, retrying in {:?} (attempt {}/{})",
-                            status.as_u16(), delay, attempt + 1, stream_cfg.retry_max
+                            status.as_u16(),
+                            delay,
+                            attempt + 1,
+                            stream_cfg.retry_max
                         );
                         sleep(delay).await;
                         continue;
@@ -513,43 +575,65 @@ async fn start_proxy_stream(
                     interval.tick().await; // skip first immediate tick
                     loop {
                         interval.tick().await;
-                        if ping_tx.send("event: ping\ndata: {\"type\":\"ping\"}\n\n".to_string()).is_err() {
+                        if ping_tx
+                            .send("event: ping\ndata: {\"type\":\"ping\"}\n\n".to_string())
+                            .is_err()
+                        {
                             break; // client disconnected
                         }
                         tracing::trace!("[stream] Sent ping keepalive");
                     }
                 });
 
-                while let Some(chunk_result) = stream.next().await {
-                    match chunk_result {
-                        Ok(chunk) => {
-                            let data_lines = parser.feed(&chunk);
-                            for data_str in &data_lines {
-                                if data_str == "[DONE]" {
-                                    let done_events = translator.handle_done();
-                                    send_events(&tx, &done_events);
+                // Stream upstream chunks to client, aborting immediately on disconnect.
+                // Uses tokio::select! to race tx.closed() (client disconnect) against
+                // the next upstream chunk. This ensures we never get stuck waiting on
+                // upstream when the client is already gone.
+                loop {
+                    tokio::select! {
+                        // Fires immediately when Axum drops rx (client disconnects)
+                        _ = tx.closed() => {
+                            tracing::warn!("[stream] Client disconnected — aborting stream");
+                            ping_handle.abort();
+                            return;
+                        }
+                        // Fetch next chunk from upstream
+                        chunk_result = stream.next() => {
+                            match chunk_result {
+                                Some(Ok(chunk)) => {
+                                    let data_lines = parser.feed(&chunk);
+                                    for data_str in &data_lines {
+                                        if data_str == "[DONE]" {
+                                            let done_events = translator.handle_done();
+                                            send_events(&tx, &done_events);
+                                            break;
+                                        }
+                                        match serde_json::from_str::<OpenAIStreamChunk>(data_str) {
+                                            Ok(chunk_data) => {
+                                                let events = translator.feed_chunk(&chunk_data);
+                                                send_events(&tx, &events);
+                                            }
+                                            Err(e) => {
+                                                tracing::debug!(
+                                                    "[stream] Failed to parse chunk: {} | data={}",
+                                                    e,
+                                                    &data_str[..data_str.len().min(512)]
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    tracing::error!("[stream] Stream read error: {}", e);
+                                    last_error = Some(format!("Stream read error: {}", e));
+                                    upstream_fatal = true;
                                     break;
                                 }
-                                match serde_json::from_str::<OpenAIStreamChunk>(data_str) {
-                                    Ok(chunk_data) => {
-                                        let events = translator.feed_chunk(&chunk_data);
-                                        send_events(&tx, &events);
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            "[stream] Failed to parse chunk: {} | data={}",
-                                            e,
-                                            &data_str[..data_str.len().min(512)]
-                                        );
-                                    }
+                                None => {
+                                    // Stream complete
+                                    break;
                                 }
                             }
-                        }
-                        Err(e) => {
-                            tracing::error!("[stream] Stream read error: {}", e);
-                            last_error = Some(format!("Stream read error: {}", e));
-                            upstream_fatal = true;
-                            break;
                         }
                     }
                 }
@@ -560,10 +644,14 @@ async fn start_proxy_stream(
                 if !translator.data_received() {
                     circuit_breaker.record_failure().await;
                     tracing::error!("[stream] Upstream returned HTTP 200 with empty body");
-                    send_events(&tx, &[SseEvent::Error {
-                        message: "Upstream returned an empty response (HTTP 200). \
-                                  The request may have been intercepted by a proxy or gateway.".to_string(),
-                    }]);
+                    send_events(
+                        &tx,
+                        &[SseEvent::Error {
+                            message: "Upstream returned an empty response (HTTP 200). \
+                                  The request may have been intercepted by a proxy or gateway."
+                                .to_string(),
+                        }],
+                    );
                     upstream_fatal = true;
                 } else {
                     circuit_breaker.record_success().await;
@@ -604,9 +692,15 @@ fn send_events(tx: &mpsc::UnboundedSender<String>, events: &[SseEvent]) {
 
 fn finalize_with_error(message: &str) -> Vec<SseEvent> {
     vec![
-        SseEvent::Error { message: message.to_string() },
+        SseEvent::Error {
+            message: message.to_string(),
+        },
         SseEvent::ContentBlockStop { index: 0 },
-        SseEvent::MessageDelta { stop_reason: "end_turn".to_string(), input_tokens: 0, output_tokens: 0 },
+        SseEvent::MessageDelta {
+            stop_reason: "end_turn".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        },
         SseEvent::MessageStop,
     ]
 }
@@ -614,7 +708,9 @@ fn finalize_with_error(message: &str) -> Vec<SseEvent> {
 fn compute_backoff(attempt: u32, base_delay: Duration) -> Duration {
     let delay_ms = base_delay.as_millis() as f64;
     let exponential = delay_ms * (2u64.pow(attempt) as f64);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let jitter = 0.75 + ((now.as_nanos() as f64 * 0.0001).fract() * 0.5);
     Duration::from_millis((exponential * jitter) as u64)
 }
@@ -640,10 +736,7 @@ fn generate_request_id() -> String {
 
 /// Axum middleware that logs every request in CLIProxyAPI format:
 /// [2026-07-30 07:23:04] [a1b2c3d4] [info ] 200 |         656ms |      172.20.0.1 | POST    "/v1/messages"
-pub async fn logging_middleware(
-    req: Request,
-    next: Next,
-) -> Response {
+pub async fn logging_middleware(req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().clone();
     let uri = req.uri().clone();

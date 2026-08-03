@@ -163,13 +163,30 @@ pub struct ToolChoice {
 /// An SSE event in Anthropic format.
 #[derive(Debug, Clone)]
 pub enum SseEvent {
-    MessageStart { id: String, model: String },
-    ContentBlockStart { index: u32, block: ContentBlockStartType },
-    ContentBlockDelta { index: u32, delta: ContentDeltaType },
-    ContentBlockStop { index: u32 },
-    MessageDelta { stop_reason: String, input_tokens: u32, output_tokens: u32 },
+    MessageStart {
+        id: String,
+        model: String,
+    },
+    ContentBlockStart {
+        index: u32,
+        block: ContentBlockStartType,
+    },
+    ContentBlockDelta {
+        index: u32,
+        delta: ContentDeltaType,
+    },
+    ContentBlockStop {
+        index: u32,
+    },
+    MessageDelta {
+        stop_reason: String,
+        input_tokens: u32,
+        output_tokens: u32,
+    },
     MessageStop,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// The type of content block being started.

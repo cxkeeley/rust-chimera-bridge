@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
-use crate::models::anthropic::{
-    ContentBlockStartType, ContentDeltaType, SseEvent,
-};
+use crate::models::anthropic::{ContentBlockStartType, ContentDeltaType, SseEvent};
 use crate::models::openai::{OpenAIStreamChunk, OpenAIToolCallDelta};
 
 // ── Tool Call Sanitization ───────────────────────────────────────────────────
@@ -31,7 +29,13 @@ static TOOL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn sanitize_tool_id(id: &str) -> String {
     let sanitized: String = id
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if sanitized.is_empty() {
         let nanos = std::time::SystemTime::now()
@@ -52,7 +56,9 @@ fn canonical_tool_name(name: &str) -> String {
 
 /// Build a tool name map from the original Claude request's tools array.
 /// Maps canonical name → original name for case-insensitive lookup.
-pub fn build_tools_list(tools: &Option<Vec<crate::models::anthropic::AnthropicTool>>) -> HashMap<String, String> {
+pub fn build_tools_list(
+    tools: &Option<Vec<crate::models::anthropic::AnthropicTool>>,
+) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(tools) = tools {
         for tool in tools {
@@ -420,9 +426,7 @@ impl SseTranslator {
                     index: idx,
                     block: ContentBlockStartType::Text,
                 });
-                events.push(SseEvent::ContentBlockStop {
-                    index: idx,
-                });
+                events.push(SseEvent::ContentBlockStop { index: idx });
             }
         }
 
@@ -432,9 +436,10 @@ impl SseTranslator {
         // Empty upstream guard
         if self.block_index == 0 && self.active_tools.is_empty() {
             events.push(SseEvent::Error {
-                message: "The upstream AI model closed the connection without generating any content. \
+                message:
+                    "The upstream AI model closed the connection without generating any content. \
                           It may have crashed, timed out, or rejected the payload silently."
-                    .to_string(),
+                        .to_string(),
             });
             events.push(SseEvent::ContentBlockStop { index: 0 });
         }
@@ -564,9 +569,7 @@ impl SseTranslator {
                         index: text_idx,
                         block: ContentBlockStartType::Text,
                     });
-                    events.push(SseEvent::ContentBlockStop {
-                        index: text_idx,
-                    });
+                    events.push(SseEvent::ContentBlockStop { index: text_idx });
                 }
             }
 
@@ -577,21 +580,34 @@ impl SseTranslator {
             let tool_id = if let Some(upstream_id) = &tc.id {
                 sanitize_tool_id(upstream_id)
             } else {
-                format!("toolu_{}", Uuid::new_v4().to_string().replace('-', "")[..24].to_string())
+                format!(
+                    "toolu_{}",
+                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                )
             };
 
-            self.active_tools.insert(idx, ActiveTool {
-                tool_id,
-                name: String::new(),
-                args: String::new(),
-                block_index: 0, // will be set when started
-                started: false,
-            });
+            self.active_tools.insert(
+                idx,
+                ActiveTool {
+                    tool_id,
+                    name: String::new(),
+                    args: String::new(),
+                    block_index: 0, // will be set when started
+                    started: false,
+                },
+            );
         }
 
         // Check if we need to emit tool_use start — compute block index before mutable borrow
-        let needs_start = self.active_tools.get(&idx)
-            .map(|info| !info.started && !info.name.is_empty() && !info.tool_id.is_empty() && !self.content_blocks_stopped)
+        let needs_start = self
+            .active_tools
+            .get(&idx)
+            .map(|info| {
+                !info.started
+                    && !info.name.is_empty()
+                    && !info.tool_id.is_empty()
+                    && !self.content_blocks_stopped
+            })
             .unwrap_or(false);
 
         let start_block_index = if needs_start {
@@ -626,10 +642,7 @@ impl SseTranslator {
                 let name = info.name.clone();
                 events.push(SseEvent::ContentBlockStart {
                     index: block_index,
-                    block: ContentBlockStartType::ToolUse {
-                        id: tool_id,
-                        name,
-                    },
+                    block: ContentBlockStartType::ToolUse { id: tool_id, name },
                 });
                 info.started = true;
                 self.saw_tool_call = true;
@@ -704,7 +717,10 @@ impl SseTranslator {
                 if let Some(obj) = args.as_object_mut() {
                     if obj.contains_key("status") && !STATUS_ALLOWED.contains(&info.name.as_str()) {
                         obj.remove("status");
-                        tracing::debug!("[finalize] Stripped hallucinated 'status' field from {} call", info.name);
+                        tracing::debug!(
+                            "[finalize] Stripped hallucinated 'status' field from {} call",
+                            info.name
+                        );
                     }
                 }
 
@@ -713,7 +729,8 @@ impl SseTranslator {
                     if let Some(default) = empty_args_default(&info.name) {
                         tracing::warn!(
                             "[finalize] Empty args for '{}' — injecting safe default: {}",
-                            info.name, default
+                            info.name,
+                            default
                         );
                         args = default;
                     }
@@ -721,7 +738,8 @@ impl SseTranslator {
 
                 // Serialize args as JSON string for partial_json field
                 let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
-                let args_json = serde_json::to_string(&args_str).unwrap_or_else(|_| "\"{}\"".to_string());
+                let args_json =
+                    serde_json::to_string(&args_str).unwrap_or_else(|_| "\"{}\"".to_string());
 
                 events.push(SseEvent::ContentBlockStart {
                     index: block_index,
@@ -734,9 +752,7 @@ impl SseTranslator {
                     index: block_index,
                     delta: ContentDeltaType::InputJsonDelta(args_json),
                 });
-                events.push(SseEvent::ContentBlockStop {
-                    index: block_index,
-                });
+                events.push(SseEvent::ContentBlockStop { index: block_index });
 
                 self.saw_tool_call = true;
             }
@@ -849,8 +865,12 @@ mod tests {
         let mut translator = SseTranslator::new(HashMap::new());
         let events = translator.feed_chunk(&make_text_chunk("Hello"));
         assert!(!events.is_empty());
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockDelta { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SseEvent::ContentBlockDelta { .. })));
     }
 
     #[test]
@@ -858,7 +878,9 @@ mod tests {
         let mut translator = SseTranslator::new(HashMap::new());
         let events = translator.feed_chunk(&make_reasoning_chunk("Let me think..."));
         assert!(!events.is_empty());
-        assert!(events.iter().any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SseEvent::ContentBlockStart { .. })));
     }
 
     #[test]
@@ -873,7 +895,9 @@ mod tests {
         let mut translator = SseTranslator::new(HashMap::new());
         translator.feed_chunk(&make_text_chunk("Hello"));
         let events = translator.finalize(false);
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SseEvent::MessageDelta { .. })));
         assert!(events.iter().any(|e| matches!(e, SseEvent::MessageStop)));
     }
 
@@ -885,7 +909,9 @@ mod tests {
         chunk.choices[0].finish_reason = Some("stop".to_string());
         translator.feed_chunk(&chunk);
         let events = translator.finalize(false);
-        let delta = events.iter().find(|e| matches!(e, SseEvent::MessageDelta { .. }));
+        let delta = events
+            .iter()
+            .find(|e| matches!(e, SseEvent::MessageDelta { .. }));
         assert!(delta.is_some());
         if let Some(SseEvent::MessageDelta { stop_reason, .. }) = delta {
             assert_eq!(stop_reason, "end_turn");
@@ -895,7 +921,10 @@ mod tests {
     #[test]
     fn test_fix_json_single_quotes() {
         assert_eq!(fix_json("{'a': 1, 'b': '2'}"), "{\"a\": 1, \"b\": \"2\"}");
-        assert_eq!(fix_json("{\"t\": 'He said \"hi\"'}"), "{\"t\": \"He said \\\"hi\\\"\"}");
+        assert_eq!(
+            fix_json("{\"t\": 'He said \"hi\"'}"),
+            "{\"t\": \"He said \\\"hi\\\"\"}"
+        );
         assert_eq!(fix_json("{'a': 'hello'}"), "{\"a\": \"hello\"}");
     }
 
@@ -918,7 +947,9 @@ mod tests {
         let mut translator = SseTranslator::new(HashMap::new());
         translator.feed_chunk(&make_text_chunk("Hello"));
         let events = translator.handle_done();
-        assert!(events.iter().any(|e| matches!(e, SseEvent::MessageDelta { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, SseEvent::MessageDelta { .. })));
         assert!(events.iter().any(|e| matches!(e, SseEvent::MessageStop)));
     }
 }

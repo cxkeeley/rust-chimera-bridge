@@ -8,6 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY ./target/release/chimera-bridge /app/chimera-bridge
 
+# Log directory (mounted as a volume from docker-compose)
+RUN mkdir -p /app/logs
+
 EXPOSE 57123
 
 CMD ["/app/chimera-bridge"]

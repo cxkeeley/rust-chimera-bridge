@@ -10,6 +10,8 @@ services:
     dns:
       - 8.8.8.8
       - 1.1.1.1
+    volumes:
+      - bridge-logs:/app/logs
     healthcheck:
       test: ['CMD', 'curl', '-f', 'http://localhost:57123/health']
       interval: 15s
@@ -21,3 +23,6 @@ services:
       options:
         max-size: '10m'
         max-file: '3'
+
+volumes:
+  bridge-logs:

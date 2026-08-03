@@ -1,5 +1,5 @@
-use std::path::PathBuf;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 /// Top-level configuration for the Chimera Bridge.
 #[derive(Debug, Clone, Deserialize)]
@@ -80,29 +80,67 @@ pub struct PersonaConfig {
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
+    #[serde(default = "default_log_dir")]
+    pub log_dir: String,
+    #[serde(default = "default_max_log_files")]
+    pub max_log_files: usize,
+}
+
+fn default_log_dir() -> String {
+    "".to_string()
+}
+
+fn default_max_log_files() -> usize {
+    7
 }
 
 // ── Defaults ────────────────────────────────────────────────────────────────
 
-fn default_host() -> String { "0.0.0.0".to_string() }
-fn default_port() -> u16 { 57123 }
-fn default_max_payload() -> usize { 52_428_800 }
-fn default_model_name() -> String { "deepseek-v4-flash".to_string() }
-fn default_true() -> bool { true }
-fn default_timeout() -> f64 { 300.0 }
-fn default_retry_attempts() -> u32 { 2 }
-fn default_retry_delay() -> f64 { 0.5 }
-fn default_max_tokens() -> u32 { 262_144 }
-fn default_rl_requests() -> u32 { 100 }
-fn default_rl_window() -> f64 { 1.0 }
-fn default_persona_file() -> String { "persona.md".to_string() }
-fn default_log_level() -> String { "info".to_string() }
+fn default_host() -> String {
+    "0.0.0.0".to_string()
+}
+fn default_port() -> u16 {
+    57123
+}
+fn default_max_payload() -> usize {
+    52_428_800
+}
+fn default_model_name() -> String {
+    "deepseek-v4-flash".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_timeout() -> f64 {
+    300.0
+}
+fn default_retry_attempts() -> u32 {
+    2
+}
+fn default_retry_delay() -> f64 {
+    0.5
+}
+fn default_max_tokens() -> u32 {
+    262_144
+}
+fn default_rl_requests() -> u32 {
+    100
+}
+fn default_rl_window() -> f64 {
+    1.0
+}
+fn default_persona_file() -> String {
+    "persona.md".to_string()
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
 
 impl Config {
     /// Load config from a TOML file, then overlay environment variables.
     pub fn from_env() -> anyhow::Result<Self> {
-        let config_path = std::env::var("CHIMERA_CONFIG")
-            .unwrap_or_else(|_| "config.toml".to_string());
+        let config_path =
+            std::env::var("CHIMERA_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
 
         let config_path = PathBuf::from(&config_path);
         let mut config: Config = if config_path.exists() {
@@ -126,31 +164,47 @@ impl Config {
             config.upstream.ssl_verify = val == "true";
         }
         if let Ok(val) = std::env::var("BRIDGE_TEMPERATURE") {
-            if let Ok(v) = val.parse() { config.model.temperature = v; }
+            if let Ok(v) = val.parse() {
+                config.model.temperature = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_MAX_TOKENS") {
-            if let Ok(v) = val.parse() { config.model.max_tokens = v; }
+            if let Ok(v) = val.parse() {
+                config.model.max_tokens = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_UPSTREAM_TIMEOUT") {
-            if let Ok(v) = val.parse() { config.upstream.timeout_secs = v; }
+            if let Ok(v) = val.parse() {
+                config.upstream.timeout_secs = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_RETRY_MAX_ATTEMPTS") {
-            if let Ok(v) = val.parse() { config.upstream.retry_max_attempts = v; }
+            if let Ok(v) = val.parse() {
+                config.upstream.retry_max_attempts = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_RETRY_BASE_DELAY") {
-            if let Ok(v) = val.parse() { config.upstream.retry_base_delay_secs = v; }
+            if let Ok(v) = val.parse() {
+                config.upstream.retry_base_delay_secs = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_MAX_PAYLOAD_SIZE") {
-            if let Ok(v) = val.parse() { config.server.max_payload_size = v; }
+            if let Ok(v) = val.parse() {
+                config.server.max_payload_size = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_RATE_LIMIT_ENABLED") {
             config.rate_limit.enabled = val == "true";
         }
         if let Ok(val) = std::env::var("BRIDGE_RATE_LIMIT_REQUESTS") {
-            if let Ok(v) = val.parse() { config.rate_limit.max_requests = v; }
+            if let Ok(v) = val.parse() {
+                config.rate_limit.max_requests = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_RATE_LIMIT_WINDOW") {
-            if let Ok(v) = val.parse() { config.rate_limit.window_seconds = v; }
+            if let Ok(v) = val.parse() {
+                config.rate_limit.window_seconds = v;
+            }
         }
         if let Ok(val) = std::env::var("BRIDGE_MODEL_PARAMS_ENABLED") {
             config.model.model_params_enabled = val == "true";
@@ -161,8 +215,18 @@ impl Config {
         if let Ok(val) = std::env::var("BRIDGE_LOG_LEVEL") {
             config.logging.level = val;
         }
+        if let Ok(val) = std::env::var("BRIDGE_LOG_DIR") {
+            config.logging.log_dir = val;
+        }
+        if let Ok(val) = std::env::var("BRIDGE_MAX_LOG_FILES") {
+            if let Ok(v) = val.parse() {
+                config.logging.max_log_files = v;
+            }
+        }
         if let Ok(val) = std::env::var("PORT") {
-            if let Ok(v) = val.parse() { config.server.port = v; }
+            if let Ok(v) = val.parse() {
+                config.server.port = v;
+            }
         }
         if let Ok(val) = std::env::var("HOST") {
             config.server.host = val;
@@ -212,6 +276,8 @@ impl Default for Config {
             },
             logging: LoggingConfig {
                 level: default_log_level(),
+                log_dir: default_log_dir(),
+                max_log_files: default_max_log_files(),
             },
         }
     }
